@@ -1,0 +1,45 @@
+# usb_relay_top constraints for Lattice ECP5 (LFE5U-25F).
+#
+# TIMING (valid on any board)
+FREQUENCY PORT "clk_in" 60 MHZ;
+
+# PINS - to be supplied.  Replace every "??" with the ball name and delete the leading "#".
+# IO_TYPE is LVCMOS33 for a 3.3 V ULPI PHY; use LVCMOS18 for a 1.8 V PHY.
+#
+# LOCATE COMP "clk_in"         SITE "??";   IOBUF PORT "clk_in"         IO_TYPE=LVCMOS33;
+#
+# -- PHY facing the host (PC) --
+# LOCATE COMP "h_ulpi_clk"     SITE "??";   IOBUF PORT "h_ulpi_clk"     IO_TYPE=LVCMOS33 SLEWRATE=FAST;
+# LOCATE COMP "h_ulpi_dir"     SITE "??";   IOBUF PORT "h_ulpi_dir"     IO_TYPE=LVCMOS33;
+# LOCATE COMP "h_ulpi_nxt"     SITE "??";   IOBUF PORT "h_ulpi_nxt"     IO_TYPE=LVCMOS33;
+# LOCATE COMP "h_ulpi_stp"     SITE "??";   IOBUF PORT "h_ulpi_stp"     IO_TYPE=LVCMOS33 SLEWRATE=FAST;
+# LOCATE COMP "h_ulpi_rst"     SITE "??";   IOBUF PORT "h_ulpi_rst"     IO_TYPE=LVCMOS33;
+# LOCATE COMP "h_ulpi_data[0]" SITE "??";   IOBUF PORT "h_ulpi_data[0]" IO_TYPE=LVCMOS33 SLEWRATE=FAST;
+# LOCATE COMP "h_ulpi_data[1]" SITE "??";   IOBUF PORT "h_ulpi_data[1]" IO_TYPE=LVCMOS33 SLEWRATE=FAST;
+# LOCATE COMP "h_ulpi_data[2]" SITE "??";   IOBUF PORT "h_ulpi_data[2]" IO_TYPE=LVCMOS33 SLEWRATE=FAST;
+# LOCATE COMP "h_ulpi_data[3]" SITE "??";   IOBUF PORT "h_ulpi_data[3]" IO_TYPE=LVCMOS33 SLEWRATE=FAST;
+# LOCATE COMP "h_ulpi_data[4]" SITE "??";   IOBUF PORT "h_ulpi_data[4]" IO_TYPE=LVCMOS33 SLEWRATE=FAST;
+# LOCATE COMP "h_ulpi_data[5]" SITE "??";   IOBUF PORT "h_ulpi_data[5]" IO_TYPE=LVCMOS33 SLEWRATE=FAST;
+# LOCATE COMP "h_ulpi_data[6]" SITE "??";   IOBUF PORT "h_ulpi_data[6]" IO_TYPE=LVCMOS33 SLEWRATE=FAST;
+# LOCATE COMP "h_ulpi_data[7]" SITE "??";   IOBUF PORT "h_ulpi_data[7]" IO_TYPE=LVCMOS33 SLEWRATE=FAST;
+#
+# -- PHY facing the device (mouse) --
+# LOCATE COMP "d_ulpi_clk"     SITE "??";   IOBUF PORT "d_ulpi_clk"     IO_TYPE=LVCMOS33 SLEWRATE=FAST;
+# LOCATE COMP "d_ulpi_dir"     SITE "??";   IOBUF PORT "d_ulpi_dir"     IO_TYPE=LVCMOS33;
+# LOCATE COMP "d_ulpi_nxt"     SITE "??";   IOBUF PORT "d_ulpi_nxt"     IO_TYPE=LVCMOS33;
+# LOCATE COMP "d_ulpi_stp"     SITE "??";   IOBUF PORT "d_ulpi_stp"     IO_TYPE=LVCMOS33 SLEWRATE=FAST;
+# LOCATE COMP "d_ulpi_rst"     SITE "??";   IOBUF PORT "d_ulpi_rst"     IO_TYPE=LVCMOS33;
+# LOCATE COMP "d_ulpi_data[0]" SITE "??";   IOBUF PORT "d_ulpi_data[0]" IO_TYPE=LVCMOS33 SLEWRATE=FAST;
+# LOCATE COMP "d_ulpi_data[1]" SITE "??";   IOBUF PORT "d_ulpi_data[1]" IO_TYPE=LVCMOS33 SLEWRATE=FAST;
+# LOCATE COMP "d_ulpi_data[2]" SITE "??";   IOBUF PORT "d_ulpi_data[2]" IO_TYPE=LVCMOS33 SLEWRATE=FAST;
+# LOCATE COMP "d_ulpi_data[3]" SITE "??";   IOBUF PORT "d_ulpi_data[3]" IO_TYPE=LVCMOS33 SLEWRATE=FAST;
+# LOCATE COMP "d_ulpi_data[4]" SITE "??";   IOBUF PORT "d_ulpi_data[4]" IO_TYPE=LVCMOS33 SLEWRATE=FAST;
+# LOCATE COMP "d_ulpi_data[5]" SITE "??";   IOBUF PORT "d_ulpi_data[5]" IO_TYPE=LVCMOS33 SLEWRATE=FAST;
+# LOCATE COMP "d_ulpi_data[6]" SITE "??";   IOBUF PORT "d_ulpi_data[6]" IO_TYPE=LVCMOS33 SLEWRATE=FAST;
+# LOCATE COMP "d_ulpi_data[7]" SITE "??";   IOBUF PORT "d_ulpi_data[7]" IO_TYPE=LVCMOS33 SLEWRATE=FAST;
+#
+# -- status LEDs (optional) --
+# LOCATE COMP "led[0]"         SITE "??";   IOBUF PORT "led[0]"         IO_TYPE=LVCMOS33;
+# LOCATE COMP "led[1]"         SITE "??";   IOBUF PORT "led[1]"         IO_TYPE=LVCMOS33;
+# LOCATE COMP "led[2]"         SITE "??";   IOBUF PORT "led[2]"         IO_TYPE=LVCMOS33;
+# LOCATE COMP "led[3]"         SITE "??";   IOBUF PORT "led[3]"         IO_TYPE=LVCMOS33;

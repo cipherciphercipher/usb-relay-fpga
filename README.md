@@ -1,0 +1,64 @@
+# usb-relay-fpga
+
+A transparent USB relay for a Lattice ECP5-25F with two ULPI PHYs:
+
+    host (PC) <--USB--> PHY H <--ULPI--> FPGA <--ULPI--> PHY D <--USB--> device (mouse, hub, ...)
+
+The host enumerates and uses the device through the FPGA. Every packet crosses in both
+directions unchanged - tokens, data, ACK, NAK, STALL, NYET - at low, full and high speed.
+The FPGA never answers for the device and never polls it.
+
+Status: proven in simulation and in place-and-route. **Not yet run on hardware** (no board,
+no pin-out yet).
+
+| Read | For |
+|---|---|
+| [docs/REPORT.md](docs/REPORT.md) | the short, plain-language report: what was built, what is proven, what is not |
+| [docs/TECHNICAL.md](docs/TECHNICAL.md) | the full technical report |
+| [docs/RESULTS.md](docs/RESULTS.md) | every test with its measured numbers |
+
+## Layout
+
+| Path | What |
+|---|---|
+| `rtl/usb_relay_core.v` | the relay, technology independent (wires the four modules below together) |
+| `rtl/fsls_repeater.v` | full/low-speed path: line-state repeater, 240 MHz |
+| `rtl/hs_channel.v` | high-speed path: byte cut-through between the PHYs |
+| `rtl/relay_ctrl.v` | port controller: attach, speed, reset, chirp, suspend, unplug |
+| `rtl/ulpi_port.v` | ULPI link for one PHY |
+| `rtl/usb_relay_top.v` | ECP5 wrapper: PLL, pins, reset |
+| `syn/relay.lpf` | constraints template - **pins to be filled in** |
+| `syn/trial_pins.lpf` | stand-in pin-out used only for timing trials |
+| `syn/build.py`, `syn/sweep.py` | synthesis, place-and-route, timing |
+| `sim/` | simulation: PHY, wire, host, device and hub models, and the tests |
+| `docs/` | reports and generated result tables |
+
+## Running it
+
+Tools: Python 3.12 and four pip packages (`pip install -r requirements.txt`): yosys and
+nextpnr-ecp5 as YoWASP builds, zig as the C++ compiler, pytest. Nothing else is needed.
+Developed and run on Windows; the scripts are written to work elsewhere but have only been
+run there.
+
+```
+python -m pytest sim -q                 # every test except the long ones (about 15 minutes)
+python -m pytest sim -q --slow          # everything, including 127 devices and real-world timing
+python sim/results_table.py             # tables from the last test run
+python syn/build.py --speed 6 --lpf syn/trial_pins.lpf     # synthesis, place-and-route, bitstream
+python syn/sweep.py                     # several seeds and both speed grades
+```
+
+The tests compile the RTL into a cycle-accurate model (yosys CXXRTL) and drive it from
+Python; no vendor simulator is used.
+
+## Building for a real board
+
+1. Fill in `syn/relay.lpf` (pins, I/O voltage). See `docs/REPORT.md` for the list of
+   things that have to be known first.
+2. Check the three parameters at the top of `rtl/usb_relay_top.v` (clock forwarding,
+   PHY reset polarity, VBUS control bits).
+3. `python syn/build.py --speed 6 --package <package> --lpf syn/relay.lpf`
+
+The RTL is plain Verilog-2001. To use Lattice Diamond instead of the open-source flow, add
+the five files in `rtl/` to a project with `usb_relay_top` as the top level and the same
+`.lpf`.

@@ -1,0 +1,5 @@
+# Everything the simulation and the FPGA build need.  pip install -r requirements.txt
+yowasp-yosys>=0.71
+yowasp-nextpnr-ecp5>=0.11
+ziglang>=0.17
+pytest>=9
