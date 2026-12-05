@@ -374,6 +374,29 @@ constrain these paths properly (`INPUT_SETUP`, `CLOCK_TO_OUT`).
 
 ## 10. What has to be known before a board build
 
+Answered for the Cynthion r1.4 (`rtl/cynthion_top.v`, `syn/cynthion_r1_4.lpf`): the PHYs
+are USB3343, which implement 6-pin FS/LS serial mode and assert DIR in it (USB334x data
+sheet, section 6.6, table 6.9; Interface Control bit 0 and ClockSuspendM as used here); the
+FPGA drives one 60 MHz clock to both PHYs from the board's 60 MHz oscillator; all pins are
+3.3 V; PHY reset is active low; VBUS for TARGET-A is the AUX port's VBUS through a board
+switch; the FPGA is an LFE5U-12F (25F is a listed substitute). Built for both parts at
+speed grade 6: ULPI clock 97 MHz (needs 60), sampler 291 MHz (needs 240), 1,831 LUTs.
+USB3343 timing in ULPI clock-input mode (data sheet table 4.4): set-up 3 ns, hold 0 ns,
+output delay 0.5 to 6.0 ns. With the real pins nextpnr reports at most 11.4 ns from a ULPI
+input pin to a 60 MHz register and 9.8 ns from a register to an output pin. Repeating the
+section 9 sum with these figures (clock out of the FPGA still taken as 3.5 ns, board 0.5 ns):
+
+| PHY clock | Input side slack | Output side slack |
+|---|---|---|
+| quarter period early (`ULPI_CLK_PHASE` 6, default) | about -0.6 ns | about +2.7 ns |
+| 3/8 period early (`ULPI_CLK_PHASE` 5) | about +1.5 ns | about +0.6 ns |
+
+These are estimates (the clock-out delay is not measured and the worst pin path is used for
+every pin), so both are built: `python syn/build.py --cynthion --device 25k --phase 5`. Try
+phase 5 first on the board, then 6. Still open: a first run on hardware.
+
+For any other board:
+
 1. PHY part number. Does it implement ULPI 6-pin FS/LS serial mode (Interface Control bit
    0)? Does DIR go high in serial mode? Both behaviours are handled, but without serial
    mode full/low speed cannot work on this hardware at all.

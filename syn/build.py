@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 RTL = ["rtl/ulpi_port.v", "rtl/fsls_repeater.v", "rtl/hs_channel.v", "rtl/relay_ctrl.v",
        "rtl/usb_relay_core.v",
-       "rtl/usb_relay_top.v"]
+       "rtl/usb_relay_top.v", "rtl/cynthion_top.v"]
 EXTRA = []          # further RTL files are appended here as the design grows
 BELOW_NORMAL = 0x00004000
 
@@ -49,20 +49,32 @@ def main():
     ap.add_argument("--lpf", default="syn/relay.lpf")
     ap.add_argument("--top", default="usb_relay_top")
     ap.add_argument("--no-pack", action="store_true")
+    ap.add_argument("--device", choices=["25k", "12k"], default="25k",
+                    help="25k for an LFE5U-25F, 12k for an LFE5U-12F (same die, different "
+                         "ID in the bit-stream: a bit-stream for one is refused by the other)")
+    ap.add_argument("--phase", type=int, default=None,
+                    help="override ULPI_CLK_PHASE (0..7, x 45 degrees of lag) on the top level")
+    ap.add_argument("--cynthion", action="store_true",
+                    help="build cynthion_top with syn/cynthion_r1_4.lpf")
     a = ap.parse_args()
 
-    tag = a.tag or f"g{a.speed}_s{a.seed}"
+    if a.cynthion:
+        a.top, a.lpf = "cynthion_top", "syn/cynthion_r1_4.lpf"
+    tag = a.tag or (f"cynthion_{a.device}_g{a.speed}" if a.cynthion else f"g{a.speed}_s{a.seed}")
+    if a.phase is not None and not a.tag:
+        tag += f"_p{a.phase}"
     out = ROOT / "build" / tag
     out.mkdir(parents=True, exist_ok=True)
     rel = out.relative_to(ROOT).as_posix()
     files = [f for f in RTL + EXTRA if (ROOT / f).exists()]
 
     ys = "; ".join([f"read_verilog {f}" for f in files] +
+                   ([f"chparam -set ULPI_CLK_PHASE {a.phase} {a.top}"] if a.phase is not None else []) +
                    [f"synth_ecp5 -top {a.top} -json {rel}/relay.json",
                     f"tee -o {rel}/stat.txt stat"])
     run([tool("yosys"), "-p", ys], out / "yosys.log")
 
-    run([tool("nextpnr-ecp5"), "--25k", "--package", a.package, "--speed", a.speed,
+    run([tool("nextpnr-ecp5"), f"--{a.device}", "--package", a.package, "--speed", a.speed,
          "--json", f"{rel}/relay.json", "--lpf", a.lpf, "--lpf-allow-unconstrained",
          "--textcfg", f"{rel}/relay.config", "--report", f"{rel}/report.json",
          "--seed", a.seed, "--timing-allow-fail"], out / "nextpnr.log")
@@ -72,7 +84,7 @@ def main():
             out / "ecppack.log")
 
     rep = json.loads((out / "report.json").read_text())
-    print(f"== {tag}: speed grade {a.speed}, package {a.package}, seed {a.seed}")
+    print(f"== {tag}: {a.top}, {a.device}, speed grade {a.speed}, package {a.package}, seed {a.seed}")
     ok = True
     for clk, v in sorted(rep["fmax"].items()):
         margin = v["achieved"] - v["constraint"]

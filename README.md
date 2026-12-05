@@ -27,6 +27,8 @@ no pin-out yet).
 | `rtl/relay_ctrl.v` | port controller: attach, speed, reset, chirp, suspend, unplug |
 | `rtl/ulpi_port.v` | ULPI link for one PHY |
 | `rtl/usb_relay_top.v` | ECP5 wrapper: PLL, pins, reset |
+| `rtl/cynthion_top.v` | the relay on a Cynthion r1.4: AUX to the PC, TARGET-A to the device |
+| `syn/cynthion_r1_4.lpf` | Cynthion r1.4 pins (generated and checked by `syn/make_cynthion_lpf.py`) |
 | `syn/relay.lpf` | constraints template - **pins to be filled in** |
 | `syn/trial_pins.lpf` | stand-in pin-out used only for timing trials |
 | `syn/build.py`, `syn/sweep.py` | synthesis, place-and-route, timing |
@@ -51,7 +53,34 @@ python syn/sweep.py                     # several seeds and both speed grades
 The tests compile the RTL into a cycle-accurate model (yosys CXXRTL) and drive it from
 Python; no vendor simulator is used.
 
-## Building for a real board
+## Cynthion r1.4
+
+Not yet run on a board.
+
+| Port | Use |
+|---|---|
+| AUX (USB-C) | to the PC (host side of the relay) |
+| TARGET-A (USB-A) | the USB device, e.g. a mouse; powered from the PC's VBUS on AUX |
+| CONTROL (USB-C) | left to the board's debug controller, for loading the FPGA |
+| TARGET-C | not used (it shares the TARGET PHY with TARGET-A) |
+
+```
+python syn/build.py --cynthion --device 25k     # board fitted with an LFE5U-25F
+python syn/build.py --cynthion --device 12k     # board fitted with an LFE5U-12F
+python syn/build.py --cynthion --device 25k --phase 5   # PHY clock 45 degrees earlier
+apollo configure build/cynthion_25k_g6_p5/relay.bit    # load into the FPGA until power-off
+```
+
+The PHY clock phase is not settled without a board (`docs/TECHNICAL.md`, section 10):
+try `--phase 5` first, then the default (6).
+
+The two chips are the same die, but a bit-stream carries the chip's ID and is refused by
+the other one, so build for the part that is actually fitted. The board's USB3343 PHYs
+support 6-pin FS/LS serial mode (USB334x data sheet, section 6.6) and take their 60 MHz
+clock from the FPGA. LEDs: 0 device attached, 1 relay running, 2 high speed, 3 activity,
+4 design loaded.
+
+## Building for another board
 
 1. Fill in `syn/relay.lpf` (pins, I/O voltage). See `docs/REPORT.md` for the list of
    things that have to be known first.
