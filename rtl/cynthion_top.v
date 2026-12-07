@@ -1,15 +1,21 @@
 // cynthion_top.v  -  usb_relay_top on a Cynthion r1.4 board.
 //
 // Port use:
-//   AUX (USB-C)       -> the PC (host side of the relay), aux_phy
+//   CONTROL (USB-C)   -> the PC (host side of the relay), control_phy
 //   TARGET-A (USB-A)  -> the mouse (device side of the relay), target_phy
-//   CONTROL (USB-C)   -> left to the board's debug controller, so the FPGA can always be
-//                        reloaded from a PC.  This design never claims the CONTROL port.
+//   AUX (USB-C)       -> kept for the control interface to the second PC (app0/app1,
+//                        not built yet).  Its PHY is held in reset, so the port is quiet.
 //   TARGET-C          -> not used.  It shares the TARGET PHY with TARGET-A.
 //
-// Power: the mouse gets the PC's 5 V.  AUX VBUS is switched through to TARGET-A
-// (aux_vbus_en); the other two pass-through switches stay off and the TARGET-A
-// discharge stays off.  With no cable in AUX the mouse has no power.
+// CONTROL is shared with the board's debug controller (Apollo), which uses it to load
+// the FPGA.  Apollo hands the port to the FPGA only while the FPGA toggles the FPGA_ADV
+// pin (here: fpga_adv, a 20 ms square wave, as GSG's ApolloAdvertiser does), and only
+// after `apollo configure`, which allows the takeover.  Pressing PROGRAM gives the port
+// back to Apollo so the board can be reloaded.
+//
+// Power: the mouse gets the PC's 5 V.  CONTROL VBUS is switched through to TARGET-A
+// (control_vbus_en); the other two pass-through switches stay off and the TARGET-A
+// discharge stays off.  With no cable in CONTROL the mouse has no power.
 //
 // Pins come from Great Scott Gadgets' r1.4 board description (cynthion_r1_4.py) and are
 // in syn/cynthion_r1_4.lpf.  The pseudo-supply pins are driven the same way GSG's own
@@ -23,17 +29,18 @@
 module cynthion_top #(
     parameter HS_ENABLE            = 1,
     parameter integer HS_CUSHION   = 2,
-    parameter integer ULPI_CLK_PHASE = 6
+    parameter integer ULPI_CLK_PHASE = 6,
+    parameter integer ADV_HALF_PERIOD = 600000     // 10 ms at 60 MHz
 ) (
     input  wire        clk_60mhz,
 
-    // AUX PHY: faces the PC
-    inout  wire [7:0]  aux_data,
-    input  wire        aux_dir,
-    input  wire        aux_nxt,
-    output wire        aux_stp,
-    output wire        aux_clk,
-    output wire        aux_rst_n,
+    // CONTROL PHY: faces the PC
+    inout  wire [7:0]  ctl_data,
+    input  wire        ctl_dir,
+    input  wire        ctl_nxt,
+    output wire        ctl_stp,
+    output wire        ctl_clk,
+    output wire        ctl_rst_n,
 
     // TARGET PHY: faces the mouse
     inout  wire [7:0]  tgt_data,
@@ -42,6 +49,12 @@ module cynthion_top #(
     output wire        tgt_stp,
     output wire        tgt_clk,
     output wire        tgt_rst_n,
+
+    // AUX PHY: reserved, held in reset
+    output wire        aux_rst_n,
+
+    // tells Apollo the FPGA wants the CONTROL port
+    output reg         fpga_adv,
 
     // VBUS switches
     output wire        aux_vbus_en,
@@ -66,15 +79,28 @@ module cynthion_top #(
         .PHY_RESET_ACTIVE_LOW(1)
     ) u_relay (
         .clk_in(clk_60mhz),
-        .h_ulpi_data(aux_data), .h_ulpi_dir(aux_dir), .h_ulpi_nxt(aux_nxt),
-        .h_ulpi_stp(aux_stp),   .h_ulpi_clk(aux_clk), .h_ulpi_rst(aux_rst_n),
+        .h_ulpi_data(ctl_data), .h_ulpi_dir(ctl_dir), .h_ulpi_nxt(ctl_nxt),
+        .h_ulpi_stp(ctl_stp),   .h_ulpi_clk(ctl_clk), .h_ulpi_rst(ctl_rst_n),
         .d_ulpi_data(tgt_data), .d_ulpi_dir(tgt_dir), .d_ulpi_nxt(tgt_nxt),
         .d_ulpi_stp(tgt_stp),   .d_ulpi_clk(tgt_clk), .d_ulpi_rst(tgt_rst_n),
         .led(st)
     );
 
-    assign aux_vbus_en        = 1'b1;
-    assign control_vbus_en    = 1'b0;
+    // FPGA_ADV: toggle every 10 ms from the board oscillator (20 ms period).
+    reg [19:0] adv_timer = 20'd0;
+    initial fpga_adv = 1'b0;
+    always @(posedge clk_60mhz) begin
+        if (adv_timer == ADV_HALF_PERIOD - 1) begin
+            adv_timer <= 20'd0;
+            fpga_adv  <= ~fpga_adv;
+        end else begin
+            adv_timer <= adv_timer + 20'd1;
+        end
+    end
+
+    assign aux_rst_n          = 1'b0;
+    assign aux_vbus_en        = 1'b0;
+    assign control_vbus_en    = 1'b1;
     assign target_c_vbus_en   = 1'b0;
     assign target_a_discharge = 1'b0;
 

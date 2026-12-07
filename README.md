@@ -16,6 +16,7 @@ no pin-out yet).
 | [docs/REPORT.md](docs/REPORT.md) | the short, plain-language report: what was built, what is proven, what is not |
 | [docs/TECHNICAL.md](docs/TECHNICAL.md) | the full technical report |
 | [docs/RESULTS.md](docs/RESULTS.md) | every test with its measured numbers |
+| [docs/INJECTION-DESIGN.md](docs/INJECTION-DESIGN.md) | plan only, not built: input injection and the WinUSB control interface on AUX |
 
 ## Layout
 
@@ -27,7 +28,7 @@ no pin-out yet).
 | `rtl/relay_ctrl.v` | port controller: attach, speed, reset, chirp, suspend, unplug |
 | `rtl/ulpi_port.v` | ULPI link for one PHY |
 | `rtl/usb_relay_top.v` | ECP5 wrapper: PLL, pins, reset |
-| `rtl/cynthion_top.v` | the relay on a Cynthion r1.4: AUX to the PC, TARGET-A to the device |
+| `rtl/cynthion_top.v` | the relay on a Cynthion r1.4: CONTROL to the PC, TARGET-A to the device |
 | `syn/cynthion_r1_4.lpf` | Cynthion r1.4 pins (generated and checked by `syn/make_cynthion_lpf.py`) |
 | `syn/relay.lpf` | constraints template - **pins to be filled in** |
 | `syn/trial_pins.lpf` | stand-in pin-out used only for timing trials |
@@ -59,10 +60,14 @@ Not yet run on a board.
 
 | Port | Use |
 |---|---|
-| AUX (USB-C) | to the PC (host side of the relay) |
-| TARGET-A (USB-A) | the USB device, e.g. a mouse; powered from the PC's VBUS on AUX |
-| CONTROL (USB-C) | left to the board's debug controller, for loading the FPGA |
+| CONTROL (USB-C) | to the PC (host side of the relay); also the port the FPGA is loaded through |
+| TARGET-A (USB-A) | the USB device, e.g. a mouse; powered from the PC's VBUS on CONTROL |
+| AUX (USB-C) | kept for a control interface; its PHY is held in reset |
 | TARGET-C | not used (it shares the TARGET PHY with TARGET-A) |
+
+CONTROL is shared with the board's debug controller (Apollo). After `apollo configure`
+the design takes the port over by toggling the FPGA_ADV pin, as Great Scott Gadgets'
+own gateware does. To load a new design, press PROGRAM: Apollo takes the port back.
 
 ```
 python syn/build.py --cynthion --device 25k     # board fitted with an LFE5U-25F

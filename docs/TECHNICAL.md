@@ -378,8 +378,10 @@ Answered for the Cynthion r1.4 (`rtl/cynthion_top.v`, `syn/cynthion_r1_4.lpf`): 
 are USB3343, which implement 6-pin FS/LS serial mode and assert DIR in it (USB334x data
 sheet, section 6.6, table 6.9; Interface Control bit 0 and ClockSuspendM as used here); the
 FPGA drives one 60 MHz clock to both PHYs from the board's 60 MHz oscillator; all pins are
-3.3 V; PHY reset is active low; VBUS for TARGET-A is the AUX port's VBUS through a board
-switch; the FPGA is an LFE5U-12F (25F is a listed substitute). Built for both parts at
+3.3 V; PHY reset is active low; the PC side is the CONTROL PHY, which the board's debug
+controller hands over only while the FPGA toggles FPGA_ADV (T6) with a 20 ms period, as
+GSG's ApolloAdvertiser does, and takes back on PROGRAM; the AUX PHY is held in reset;
+VBUS for TARGET-A is the CONTROL port's VBUS through a board switch; the FPGA is an LFE5U-12F (25F is a listed substitute). Built for both parts at
 speed grade 6: ULPI clock 97 MHz (needs 60), sampler 291 MHz (needs 240), 1,831 LUTs.
 USB3343 timing in ULPI clock-input mode (data sheet table 4.4): set-up 3 ns, hold 0 ns,
 output delay 0.5 to 6.0 ns. With the real pins nextpnr reports at most 11.4 ns from a ULPI
