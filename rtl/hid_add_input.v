@@ -1,12 +1,12 @@
-// hid_inject.v  -  changing and adding mouse and keyboard reports (skeleton)
+// hid_add_input.v  -  changing and adding mouse and keyboard reports (skeleton)
 //
 // STATUS: layout only.  The ports, the split into modules and the simple parts are
 // written; every "TODO" is open.  Not instantiated in usb_relay_core yet, not tested,
-// never run on hardware.  Plan: docs/INJECTION-DESIGN.md, sections 2 to 7.
+// never run on hardware.  Plan: docs/ADDING-INPUT-DESIGN.md, sections 2 to 7.
 //
 // Where it sits (clk60 domain, high-speed path first):
 //
-//   km_cmd (AUX lane)  --mv_* / btn_* / key_*-->  hid_inj_state  --take values-->
+//   km_cmd (AUX lane)  --mv_* / btn_* / key_*-->  hid_add_state  --take values-->
 //                                                      |
 //   hs_channel source bytes (device -> host) --> hid_hs_rewrite --> to the host PHY
 //                                                      |
@@ -14,8 +14,8 @@
 //
 //   hid_map         where each field sits in a report.  Boot-protocol layout for now;
 //                   later filled from the HID report descriptor the parser follows.
-//   hid_inj_state   what is waiting to be injected: motion accumulators, injected and
-//                   blocked buttons, injected and blocked keys.  Hands out a "take" for
+//   hid_add_state   what is waiting to be added: motion accumulators, added and
+//                   blocked buttons, added and blocked keys.  Hands out a "take" for
 //                   the next report (clamped to the field width) and only removes it
 //                   from the accumulators when the host ACKs that report.
 //   hid_hs_rewrite  high speed: changes report bytes as they pass (add to X/Y/wheel,
@@ -23,11 +23,11 @@
 //                   with the CRC of the changed packet.  Two-byte hold-back.
 //   hid_build       idle device (NAK): builds a whole report from the map and the take
 //                   values, to send in place of the device's answer.  Stub.
-//   hid_inject      the wrapper that ties the four together.
+//   hid_add_input   the wrapper that ties the four together.
 //
 // Not covered here, still to design:
 //   - full/low speed: bit-serial adder and CRC on the repeater's bit stream, plus the
-//     few-bit output delay for bit stuffing (INJECTION-DESIGN.md section 2).
+//     few-bit output delay for bit stuffing (ADDING-INPUT-DESIGN.md section 2).
 //   - suppressing the device's answer (corrupting the IN token) and absorbing the
 //     host's ACK for a built report; data-toggle fix-up afterwards (sections 3 and 7).
 //   - report IDs, non-byte-aligned fields, 12-bit X/Y packed into 3 bytes.
@@ -93,9 +93,9 @@ module hid_map (
 endmodule
 
 // -------------------------------------------------------------------------------------
-// Injection state.  Accumulates commands from km_cmd and hands out per-report values.
+// Adding-input state.  Accumulates commands from km_cmd and hands out per-report values.
 // -------------------------------------------------------------------------------------
-module hid_inj_state (
+module hid_add_state (
     input  wire        clk,
     input  wire        rst,
     input  wire        clear,
@@ -132,22 +132,22 @@ module hid_inj_state (
     output reg  [15:0] take_x,          // signed, already clamped to the field width
     output reg  [15:0] take_y,
     output reg  [15:0] take_wh,
-    output wire        inj_moving,      // to km_cmd
+    output wire        add_moving,      // to km_cmd
 
     // buttons, applied as  out = (phys & ~btn_clr) | btn_set
     output wire [4:0]  btn_set,
     output wire [4:0]  btn_clr,
     output wire [5:0]  axis_block,
 
-    // keys: injected presses (up to 6 usages) and blocked usages (up to 4)
-    output reg  [47:0] key_inj,         // 6 x 8-bit usage, 0 = empty slot
+    // keys: added presses (up to 6 usages) and blocked usages (up to 4)
+    output reg  [47:0] key_add,         // 6 x 8-bit usage, 0 = empty slot
     output reg  [31:0] key_blk          // 4 x 8-bit usage, 0 = empty slot
 );
     reg signed [31:0] acc_x, acc_y, acc_wh;
 
     assign mv_ready   = 1'b1;
     assign key_ready  = 1'b1;
-    assign inj_moving = (acc_x != 0) || (acc_y != 0) || (acc_wh != 0);
+    assign add_moving = (acc_x != 0) || (acc_y != 0) || (acc_wh != 0);
     assign btn_set    = btn_force_on;
     assign btn_clr    = btn_force_off | btn_lock;
     assign axis_block = axis_lock;
@@ -173,7 +173,7 @@ module hid_inj_state (
         if (rst || clear) begin
             acc_x <= 0;  acc_y <= 0;  acc_wh <= 0;
             take_x <= 0; take_y <= 0; take_wh <= 0;
-            key_inj <= 48'd0;
+            key_add <= 48'd0;
             key_blk <= 32'd0;
         end else begin
             // motion in
@@ -211,13 +211,13 @@ module hid_inj_state (
                 placed = 1'b0;
                 case (key_action)
                     3'd1: for (i = 0; i < 6; i = i + 1)
-                              if (!placed && key_inj[8*i +: 8] == 8'd0) begin
-                                  key_inj[8*i +: 8] <= key_usage[7:0];
+                              if (!placed && key_add[8*i +: 8] == 8'd0) begin
+                                  key_add[8*i +: 8] <= key_usage[7:0];
                                   placed = 1'b1;
                               end
                     3'd0, 3'd2: for (i = 0; i < 6; i = i + 1)
-                              if (key_inj[8*i +: 8] == key_usage[7:0])
-                                  key_inj[8*i +: 8] <= 8'd0;
+                              if (key_add[8*i +: 8] == key_usage[7:0])
+                                  key_add[8*i +: 8] <= 8'd0;
                     3'd3: for (i = 0; i < 4; i = i + 1)
                               if (!placed && key_blk[8*i +: 8] == 8'd0) begin
                                   key_blk[8*i +: 8] <= key_usage[7:0];
@@ -226,7 +226,7 @@ module hid_inj_state (
                     3'd4: for (i = 0; i < 4; i = i + 1)
                               if (key_blk[8*i +: 8] == key_usage[7:0])
                                   key_blk[8*i +: 8] <= 8'd0;
-                    3'd5: key_inj <= 48'd0;
+                    3'd5: key_add <= 48'd0;
                     3'd6: key_blk <= 32'd0;
                     default: ;
                 endcase
@@ -275,7 +275,7 @@ module hid_hs_rewrite (
     input  wire [4:0]  btn_set,
     input  wire [4:0]  btn_clr,
     input  wire [5:0]  axis_block,
-    input  wire [47:0] key_inj,
+    input  wire [47:0] key_add,
     input  wire [31:0] key_blk,
 
     // to the host side PHY
@@ -306,7 +306,7 @@ module hid_hs_rewrite (
     reg [15:0] crc;
     reg [7:0]  h0, h1;                  // hold-back: h1 is older
     reg [1:0]  nh;                      // bytes held
-    reg [2:0]  kslot;                   // next injected key to place
+    reg [2:0]  kslot;                   // next added key to place
 
     // TODO: report IDs (m_id != 0): payload byte 0 is the ID, only rewrite when it
     // matches, and the offsets count from there.
@@ -324,13 +324,13 @@ module hid_hs_rewrite (
     reg [7:0] b;
     reg [8:0] t;
     integer   j;
-    reg       is_blk, inj_here;
+    reg       is_blk, add_here;
 
     always @(*) begin
         b        = s_data;
         t        = 9'd0;
         is_blk   = 1'b0;
-        inj_here = 1'b0;
+        add_here = 1'b0;
         if (active && kind == 2'd2) begin
             if (idx == m_btn_off)
                 b = (s_data & ~{3'd0, btn_clr}) | {3'd0, btn_set};
@@ -341,17 +341,17 @@ module hid_hs_rewrite (
             if (m_wh_w != 0 && idx == m_wh_off)         begin t = add8(s_data, take_wh[7:0], 1'b0); b = t[7:0]; end
             if (m_wh_w == 16 && idx == m_wh_off + 6'd1) begin t = add8(s_data, take_wh[15:8], cy_wh); b = t[7:0]; end
         end else if (active && kind == 2'd1) begin
-            // TODO: injected/blocked modifiers into k_mod_off
+            // TODO: added/blocked modifiers into k_mod_off
             if (idx >= k_keys_off && idx < k_keys_off + {3'd0, k_n_keys}) begin
                 is_blk = 1'b0;
                 for (j = 0; j < 4; j = j + 1)
                     if (key_blk[8*j +: 8] != 8'd0 && key_blk[8*j +: 8] == s_data)
                         is_blk = 1'b1;
                 if (is_blk) b = 8'd0;
-                // empty slot: put the next injected key in.  TODO: skip keys the
+                // empty slot: put the next added key in.  TODO: skip keys the
                 // keyboard already reports, and keep slots packed to the front.
-                inj_here = (b == 8'd0) && (kslot < 3'd6);
-                if (inj_here) b = key_inj[8*kslot +: 8];
+                add_here = (b == 8'd0) && (kslot < 3'd6);
+                if (add_here) b = key_add[8*kslot +: 8];
             end
         end
     end
@@ -391,7 +391,7 @@ module hid_hs_rewrite (
                 if (idx == m_y_off)  cy_y  <= t[8];
                 if (idx == m_wh_off) cy_wh <= t[8];
             end
-            if (active && kind == 2'd1 && inj_here) kslot <= kslot + 3'd1;
+            if (active && kind == 2'd1 && add_here) kslot <= kslot + 3'd1;
         end else if (s_eop) begin
             // The two held bytes (h1, h0) are the device's CRC, and crc now covers
             // exactly the payload that was sent.
@@ -407,7 +407,7 @@ module hid_hs_rewrite (
 endmodule
 
 // -------------------------------------------------------------------------------------
-// Report builder for an idle device (INJECTION-DESIGN.md sections 3 and 7).  Stub.
+// Report builder for an idle device (ADDING-INPUT-DESIGN.md sections 3 and 7).  Stub.
 // -------------------------------------------------------------------------------------
 module hid_build (
     input  wire          clk,
@@ -437,7 +437,7 @@ endmodule
 // Wrapper.  TODO: instantiate in usb_relay_core between hs_channel's device->host
 // source and the host PHY, and wire usb_sniffer / km_cmd to it.
 // -------------------------------------------------------------------------------------
-module hid_inject (
+module hid_add_input (
     input  wire        clk,
     input  wire        rst,
     input  wire        clear,
@@ -459,7 +459,7 @@ module hid_inject (
     input  wire [15:0] key_usage,
     input  wire [2:0]  key_action,
     output wire [4:0]  phys_btn,
-    output wire        inj_moving,
+    output wire        add_moving,
 
     // usb_parser
     input  wire [127:0] mouse_rpt,
@@ -489,7 +489,7 @@ module hid_inject (
     wire [15:0] take_x, take_y, take_wh;
     wire [4:0]  btn_set, btn_clr;
     wire [5:0]  axis_block;
-    wire [47:0] key_inj;
+    wire [47:0] key_add;
     wire [31:0] key_blk;
 
     // TODO: take the button byte offset from the map instead of byte 0
@@ -505,7 +505,7 @@ module hid_inject (
         .k_mod_off(k_mod_off), .k_keys_off(k_keys_off), .k_n_keys(k_n_keys)
     );
 
-    hid_inj_state u_state (
+    hid_add_state u_state (
         .clk(clk), .rst(rst), .clear(clear),
         .mv_valid(mv_valid), .mv_ready(mv_ready), .mv_kind(mv_kind), .mv_now(mv_now),
         .mv_x(mv_x), .mv_y(mv_y),
@@ -515,9 +515,9 @@ module hid_inject (
         .key_usage(key_usage), .key_action(key_action),
         .m_x_w(m_x_w), .m_y_w(m_y_w), .m_wh_w(m_wh_w),
         .m_start(m_start), .m_ack(m_ack), .m_lost(m_lost),
-        .take_x(take_x), .take_y(take_y), .take_wh(take_wh), .inj_moving(inj_moving),
+        .take_x(take_x), .take_y(take_y), .take_wh(take_wh), .add_moving(add_moving),
         .btn_set(btn_set), .btn_clr(btn_clr), .axis_block(axis_block),
-        .key_inj(key_inj), .key_blk(key_blk)
+        .key_add(key_add), .key_blk(key_blk)
     );
 
     hid_hs_rewrite u_rw (
@@ -529,7 +529,7 @@ module hid_inject (
         .k_mod_off(k_mod_off), .k_keys_off(k_keys_off), .k_n_keys(k_n_keys),
         .take_x(take_x), .take_y(take_y), .take_wh(take_wh),
         .btn_set(btn_set), .btn_clr(btn_clr), .axis_block(axis_block),
-        .key_inj(key_inj), .key_blk(key_blk),
+        .key_add(key_add), .key_blk(key_blk),
         .o_sop(o_sop), .o_valid(o_valid), .o_data(o_data), .o_eop(o_eop)
     );
 
