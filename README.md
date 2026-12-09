@@ -17,6 +17,7 @@ no pin-out yet).
 | [docs/TECHNICAL.md](docs/TECHNICAL.md) | the full technical report |
 | [docs/RESULTS.md](docs/RESULTS.md) | every test with its measured numbers |
 | [docs/INJECTION-DESIGN.md](docs/INJECTION-DESIGN.md) | plan only, not built: input injection and the WinUSB control interface on AUX |
+| [docs/CH343-LINK.md](docs/CH343-LINK.md) | control link over a CH343 serial chip (built-in Windows driver): simulation and place-and-route only |
 
 ## Layout
 
@@ -29,6 +30,9 @@ no pin-out yet).
 | `rtl/ulpi_port.v` | ULPI link for one PHY |
 | `rtl/usb_relay_top.v` | ECP5 wrapper: PLL, pins, reset |
 | `rtl/cynthion_top.v` | the relay on a Cynthion r1.4: CONTROL to the PC, TARGET-A to the device |
+| `rtl/uart_link.v` | UART link to a CH343 USB-to-serial module on PMOD A: byte streams for the command parser, FIFOs, RTS/CTS, MAKCU baud switch |
+| `host/ch343_link.py` | second-PC helper for the CH343 link (pyserial): list ports, baud switch, echo test |
+| `syn/cynthion_uart_check.v`, `syn/build_uart.py` | place-and-route check: the relay plus the link on PMOD A, looped back |
 | `syn/cynthion_r1_4.lpf` | Cynthion r1.4 pins (generated and checked by `syn/make_cynthion_lpf.py`) |
 | `syn/relay.lpf` | constraints template - **pins to be filled in** |
 | `syn/trial_pins.lpf` | stand-in pin-out used only for timing trials |
