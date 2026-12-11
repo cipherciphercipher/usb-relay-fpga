@@ -87,9 +87,14 @@ def main():
                        f"{g(r, 'turnaround_max_bits')} bits | {lim} | {note} |")
 
     out.append("\n### Hub depth against the time-out (worst-case hubs, cables and device)\n")
+    step = {"fs": 1.68, "hs": 100}
+    need = {}
+    for r in rows.values():
+        if "depth" in r and r["fits"]:
+            need[r["root"]] = r["worst_turnaround_bits"] + step[r["root"]]      # deepest that fits, plus one hub
     out.append("Each extra hub adds 1.68 bit times at full speed and 100 at high speed to the")
-    out.append("round trip, so the first depth that fails would need about 16.1 (full speed)")
-    out.append("and 804 (high speed) bit times.\n")
+    out.append(f"round trip, so the first depth that fails would need about {need.get('fs', 0):.1f} (full speed)")
+    out.append(f"and {need.get('hs', 0):.0f} (high speed) bit times.\n")
     out.append("| Root link | Hubs behind relay | Fits? | Worst turn-around | Limit |")
     out.append("|---|---|---|---|---|")
     for name, r in rows.items():

@@ -372,8 +372,7 @@ CASES = {
     "hs-3-hub-layers":                ("hs", "big",  {},                      "typical", {},                   False),
     "hs-2-hub-layers":                ("hs", "wide", {},                      "typical", {},                   True),
     "hs-3-layers-device-100-bits":    ("hs", "big",  dict(hs_resp_bits=100),  "typical", {},                   True),
-    "hs-3-layers-fastest-phy":        ("hs", "big",  {},                      "fastest", {},                   False),
-    "hs-3-layers-fastest-phy-tuned":  ("hs", "big",  {},                      "fastest", dict(HS_CUSHION=1),   True),
+    "hs-3-layers-fastest-phy":        ("hs", "big",  {},                      "fastest", {},                   True),
 }
 
 

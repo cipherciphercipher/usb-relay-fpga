@@ -56,16 +56,25 @@ module uart_fifo #(
     assign level   = wp - rp;
     assign full    = level[AW];
     assign empty   = (wp == rp);
-    assign rd_data = mem[rp[AW-1:0]];
+
+    // rd_data is mem[rp], out of a register: the memory is read one clock ahead, at
+    // the place rp will have, and a byte written to that place in the same clock is
+    // taken directly.  Same value on every clock as reading the memory at rp, without
+    // the memory's read time in front of whatever uses the byte.
+    wire          wr_go   = wr_en && !full;
+    wire [AW:0]   rp_next = rst ? {(AW + 1){1'b0}} : (rd_en && !empty) ? rp + 1'b1 : rp;
+    reg  [7:0]    head = 8'd0;
+    assign rd_data = head;
 
     always @(posedge clk) begin
-        if (wr_en && !full)
+        if (wr_go)
             mem[wp[AW-1:0]] <= wr_data;
+        head <= (wr_go && wp[AW-1:0] == rp_next[AW-1:0]) ? wr_data : mem[rp_next[AW-1:0]];
         if (rst) begin
             wp <= 0;
             rp <= 0;
         end else begin
-            if (wr_en && !full) wp <= wp + 1'b1;
+            if (wr_go) wp <= wp + 1'b1;
             if (rd_en && !empty) rp <= rp + 1'b1;
         end
     end

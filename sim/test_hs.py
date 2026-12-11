@@ -1,15 +1,16 @@
 """High-speed relay tests.
 
 At high speed the two PHYs run in ULPI synchronous mode and the relay forwards bytes
-(hs_channel).  The simulated PHYs have the pipeline delays the ULPI specification
-allows; the simulated host gives up 736 bit times after the end of its packet, the least
-USB 2.0 section 7.1.19 permits.
+(hs_channel), each on the clock edge that samples it.  The simulated PHYs have the
+pipeline delays the ULPI specification allows; the simulated host gives up 736 bit times
+after the end of its packet, the least USB 2.0 section 7.1.19 permits.
 """
 
 import pytest
 
 import usbcodec as uc
 from bench import Bench, MS, US, REAL, HSFAST, HOST_HS, HOST_FAST, compare_hs
+from kernel import T60
 from usbdev import mouse_report, make_mouse
 from usbdevice import UsbDevice
 from usbhost import HostError, Disconnected, Target
@@ -433,7 +434,8 @@ def test_hs_suspend_resume_and_remote_wakeup(record):
 @pytest.mark.parametrize("phy", ["fastest", "slowest"])
 def test_hs_every_packet_type_and_length(phy, record):
     """Raw packets both ways: every PID, 0 to 1024 data bytes, worst bit stuffing,
-    minimum gaps, sender clocks at both ends of the +/-500 ppm tolerance."""
+    minimum gaps.  The sender's clock is off against the relay's by up to 1000 ppm either
+    way: USB allows each end +/-500 ppm, so that is the most two ends can differ."""
     b = hs_bench(seed=77, phy=phy)
     b.sim.at(2 * MS, b.dev.plug)
     rng = b.rng
@@ -462,7 +464,7 @@ def test_hs_every_packet_type_and_length(phy, record):
         up += [uc.data(pid, p) for pid in (uc.DATA0, uc.DATA1, uc.DATA2, uc.MDATA) for p in payloads[:6]]
         up += [uc.data(uc.DATA1, p) for p in payloads[6:]]
         n = 0
-        for ppm in (-500, 500):
+        for ppm in (-1000, -500, 500, 1000):
             hp.tx_bit = int(round(HS_BIT * (1 + ppm * 1e-6)))
             dp.tx_bit = hp.tx_bit
             for raw in down:
@@ -502,7 +504,7 @@ def test_hs_every_packet_type_and_length(phy, record):
     assert st["packets"] == n
     s = b.status()
     assert s["drop_down"] == 0 and s["drop_up"] == 0
-    record(phy=phy, packets=n, longest_bytes=1024,
+    record(phy=phy, packets=n, longest_bytes=1024, clock_mismatch_ppm=1000,
            delay_down_bits=round(max(st["down_sop"]), 1), delay_up_bits=round(max(st["up_sop"]), 1))
 
 
@@ -588,6 +590,138 @@ def test_hs_corrupted_packet_is_passed_on_as_corrupted(record):
     assert d[0][4] is True, "the corrupted packet came out looking good"
     assert d[1][3] == uc.token(uc.IN, 1, 1) and d[1][4] is False
     record(forwarded_as_error=True)
+
+
+@pytest.mark.parametrize("case", ["half-speed", "long-stall"])
+def test_hs_running_dry_is_never_passed_off_as_a_good_packet(case, record):
+    """The relay holds nothing back, so it depends on the source PHY delivering bytes at
+    the wire's rate.  Here the source PHY does what a real one cannot:
+
+      half-speed   delivers the middle of a packet at half rate, so the transmitting PHY
+                   catches up and asks for a byte that is not there yet.  The relay must
+                   end the packet as a transmit error, not as a short packet.
+      long-stall   stops for 12 clocks in the middle.  Two clocks without a byte is how
+                   the end of a packet looks, so the relay ends it there; when more bytes
+                   turn up it must count the packet as cut short.
+
+    Either way the packet is counted, the receiver never gets it as a complete good
+    packet, and the next packet goes through untouched."""
+    b = hs_bench(seed=97)
+    b.sim.at(2 * MS, b.dev.plug)
+    raw = uc.data(uc.DATA0, bytes(range(60)))
+    stall = {i: 1 for i in range(10, 40)} if case == "half-speed" else {10: 12}
+
+    def go():
+        host = b.host
+        yield from bring_up(b)
+        host.framing = False
+        yield 300 * US
+        t0 = b.sim.now
+        assert b.status()["drop_down"] == 0
+        b.phy_h.hs_rx_stall_next = stall
+        b.bus_h.hs_send(0, raw)
+        yield 3000 * HS_BIT
+        b.bus_h.hs_send(0, uc.token(uc.IN, 1, 1))       # and the relay carries on afterwards
+        yield 3000 * HS_BIT
+        return t0
+
+    t0 = b.run(go(), 400 * MS)
+    assert not b.phy_errors()
+    d = [x for x in b.bus_d.hs_log if x[0] >= t0 and x[2] == 0]
+    assert len(d) == 2, d
+    out, flagged = d[0][3], d[0][4]
+    assert out != raw, "a packet the relay could not complete came out whole"
+    assert raw.startswith(out[:-1]), "the relay sent bytes that were never received"
+    if case == "half-speed":
+        assert flagged is True, "the relay ran dry and ended the packet as if it were complete"
+    assert d[1][3] == uc.token(uc.IN, 1, 1) and d[1][4] is False
+    s = b.status()
+    assert s["drop_down"] == 1 and s["drop_up"] == 0, s
+    record(case=case, bytes_in=len(raw), bytes_out=len(out), sent_as_error=bool(flagged), counted=1)
+
+
+def test_hs_random_stalls_are_absorbed_or_counted(record):
+    """The same fault, 60 times at random: the source PHY pauses for 1 to 6 clocks at one
+    to three random places in a packet, or delivers a stretch of it at half rate.  Short
+    pauses disappear in the bytes that are waiting for the transmitter anyway.  Whatever
+    the pattern, one of two things must be true afterwards: the packet came out byte for
+    byte and nothing was counted, or it did not and exactly one drop was counted."""
+    import random
+    rng = random.Random(2468)
+    b = hs_bench(seed=53)
+    b.sim.at(2 * MS, b.dev.plug)
+    raw = uc.data(uc.DATA1, bytes((7 * i + 3) & 0xFF for i in range(60)))
+    patterns = []
+    for k in range(60):
+        if k % 3 == 2:
+            a = rng.randrange(0, 50)
+            patterns.append({i: 1 for i in range(a, a + rng.randrange(2, 30))})
+        else:
+            patterns.append({rng.randrange(0, len(raw)): rng.randrange(1, 7)
+                             for _ in range(rng.randrange(1, 4))})
+    seen = []
+
+    def go():
+        yield from bring_up(b)
+        b.host.framing = False
+        yield 300 * US
+        for stall in patterns:
+            before = b.status()["drop_down"]
+            t0 = b.sim.now
+            b.phy_h.hs_rx_stall_next = stall
+            b.bus_h.hs_send(0, raw)
+            yield 3000 * HS_BIT
+            seen.append((stall, t0, before, b.status()["drop_down"]))
+        b.bus_h.hs_send(0, uc.token(uc.IN, 1, 1))
+        yield 3000 * HS_BIT
+
+    b.run(go(), 400 * MS)
+    assert not b.phy_errors()
+    assert b.status()["drop_up"] == 0
+    kinds = {"intact": 0, "error": 0, "short": 0}
+    for n, (stall, t0, before, after) in enumerate(seen):
+        t1 = seen[n + 1][1] if n + 1 < len(seen) else t0 + 3000 * HS_BIT
+        d = [x for x in b.bus_d.hs_log if t0 <= x[0] < t1 and x[2] == 0]
+        assert len(d) == 1, (stall, d)
+        out, flagged = d[0][3], d[0][4]
+        if out == raw and not flagged:
+            assert after == before, f"intact packet was counted as dropped: {stall}"
+            kinds["intact"] += 1
+        else:
+            assert after == before + 1, f"damaged packet was not counted (or counted twice): {stall}"
+            assert raw.startswith(out[:-1] if flagged else out), f"bytes that were never received: {stall}"
+            kinds["error" if flagged else "short"] += 1
+    last = [x for x in b.bus_d.hs_log if x[0] >= seen[-1][1] + 3000 * HS_BIT and x[2] == 0]
+    assert len(last) == 1 and last[0][3] == uc.token(uc.IN, 1, 1) and last[0][4] is False
+    assert kinds["intact"] and kinds["error"] and kinds["short"], kinds     # the test saw all three
+    record(patterns=len(seen), **kinds)
+
+
+def test_hs_wait_parameter(record):
+    """HS_WAIT is 0 in every build.  It exists for experiments with a PHY that turns out
+    to need a later transmit command: each step must add exactly one 60 MHz clock."""
+    seen = {}
+    for wait in (0, 3):
+        b = hs_bench(seed=11, params=dict(HSFAST, HS_WAIT=wait))
+        b.sim.at(3 * MS, b.dev.plug)
+
+        def go():
+            yield from bring_up(b)
+            sent = reports(8)
+            for r in sent:
+                b.func.queue(1, r)
+            assert (yield from b.host.poll(1, 1, 8, 125 * US)) == sent
+
+        b.run(go(), 600 * MS)
+        st = compare_hs(b)
+        assert b.host.timeouts == 0 and not b.phy_errors()
+        assert b.status()["drop_down"] == 0 and b.status()["drop_up"] == 0
+        seen[wait] = (max(st["down_sop"]), max(st["up_sop"]))
+    clock = T60 / HS_BIT
+    for i in (0, 1):
+        assert abs(seen[3][i] - seen[0][i] - 3 * clock) < 0.05, seen
+    record(delay_down_bits_wait0=round(seen[0][0], 1), delay_down_bits_wait3=round(seen[3][0], 1),
+           added_per_step_bits=round((seen[3][0] - seen[0][0]) / 3, 2))
 
 
 @pytest.mark.slow

@@ -89,6 +89,12 @@ module relay_ctrl #(
 
     output reg        attached,         // a device is present and debounced
     output reg        dev_hs,           // the device is high-speed capable
+    // What was learned about the device (endpoints, report layout) is to be dropped:
+    // nothing is plugged in, or the host is resetting it.  Not during suspend and
+    // resume: the device keeps its address and configuration through those and the
+    // host does not read the descriptors again.
+    output reg        forget,
+    output wire       sus_hs,           // suspended from high speed, on the repeater meanwhile
     output wire [5:0] dbg_state
 );
     localparam [1:0] OP_WRITE = 2'd0,
@@ -174,7 +180,8 @@ module relay_ctrl #(
                      ST_RS_HEXIT  = 6'd54,
                      ST_RS_HHS    = 6'd55,
                      ST_RS_DEXIT  = 6'd56,
-                     ST_RS_DHS    = 6'd57;
+                     ST_RS_DHS    = 6'd57,
+                     ST_HI_DFS    = 6'd58;
 
     reg [5:0]  st;
     reg [23:0] tmr;                 // time in the current state
@@ -254,7 +261,11 @@ module relay_ctrl #(
             ST_HD_HOFF:   begin c_data = FC_NODRIVE;                         c_next = ST_HD_DFS;    end
             ST_HD_DFS:    begin c_port_d = 1'b1; c_data = FC_FS;             c_next = ST_D_SETTLE;  end
 
-            ST_HI_HFS:    begin c_data = FC_FS;                              c_next = ST_HI_WAIT;   end
+            // Both sides go back to full-speed terminations before the look at the
+            // line: a device may decide between reset and suspend from 100 us after it
+            // has gone back itself, and must not find our high-speed terminations there.
+            ST_HI_HFS:    begin c_data = FC_FS;                              c_next = ST_HI_DFS;    end
+            ST_HI_DFS:    begin c_port_d = 1'b1; c_data = FC_FS;             c_next = ST_HI_WAIT;   end
             ST_SU_DFS:    begin c_port_d = 1'b1; c_data = FC_FS;             c_next = ST_SU_SET;    end
             ST_SU_DSER:   begin c_port_d = 1'b1; c_op = OP_ENTER;            c_next = ST_SU_HSER;   end
             ST_SU_HSER:   begin c_op = OP_ENTER;                             c_next = ST_RUN;       end
@@ -366,6 +377,7 @@ module relay_ctrl #(
     reg [3:0]  chirp_n;             // chirps sent to the device (saturating)
 
     assign h_chirp_k = 1'b1;        // towards the host we only ever chirp K
+    assign sus_hs    = was_hs;
 
     wire hs_ok = HS_ENABLE & dev_hs & ~hs_blocked & ~ls_mode;
 
@@ -385,6 +397,7 @@ module relay_ctrl #(
             hs_en      <= 1'b0;
             ls_mode    <= 1'b0;
             attached   <= 1'b0;
+            forget     <= 1'b1;
             dev_hs     <= 1'b0;
             hs_blocked <= 1'b0;
             empty_cnt  <= 8'd0;
@@ -414,7 +427,9 @@ module relay_ctrl #(
                 st     <= c_next;
                 case (st)
                     ST_SU_HSER:            was_hs <= 1'b1;
-                    ST_NG_DHS, ST_RS_DHS:  was_hs <= 1'b0;
+                    // also when a reset ends at full speed: the next resume is then
+                    // a full-speed one
+                    ST_NG_DHS, ST_RS_DHS, ST_NG_FSHSER:  was_hs <= 1'b0;
                     default: ;
                 endcase
             end
@@ -426,6 +441,7 @@ module relay_ctrl #(
                     rep_en     <= 1'b0;
                     hs_en      <= 1'b0;
                     attached   <= 1'b0;
+                    forget     <= 1'b1;
                     h_chirp_en <= 1'b0;
                     d_chirp_en <= 1'b0;
                     if (tmr == T_PHY_RESET) begin
@@ -452,6 +468,7 @@ module relay_ctrl #(
                 // Debounce: the same single-ended J for T_ATTACH without a break.
                 ST_ATTACH: begin
                     attached <= 1'b0;
+                    forget   <= 1'b1;
                     rep_en   <= 1'b0;
                     hs_en    <= 1'b0;
                     was_hs   <= 1'b0;
@@ -488,6 +505,7 @@ module relay_ctrl #(
                 ST_RUN: begin
                     rep_en <= 1'b1;
                     hs_en  <= 1'b0;
+                    forget <= 1'b0;
                     // unplug: the device port is at SE0 and it is not us driving it there
                     // (a forwarded bus reset is SE0 too, but then d_drv is set)
                     if (d_drv | d_dp | d_dm) begin
@@ -516,7 +534,7 @@ module relay_ctrl #(
 
                 // Let the repeater release both ports before the pins change role.
                 ST_STOP:    begin rep_en <= 1'b0; if (tmr == 24'd15) begin tmr <= 24'd0; st <= ST_H_EXIT;   end end
-                ST_NG_STOP: begin rep_en <= 1'b0; if (tmr == 24'd5)  begin tmr <= 24'd0; st <= ST_NG_HEXIT; end end
+                ST_NG_STOP: begin rep_en <= 1'b0; forget <= 1'b1; if (tmr == 24'd5)  begin tmr <= 24'd0; st <= ST_NG_HEXIT; end end
                 ST_RS_STOP: begin rep_en <= 1'b0; if (tmr == 24'd3)  begin tmr <= 24'd0; st <= ST_RS_HEXIT; end end
 
                 // Our chirp K to the host.
@@ -588,6 +606,7 @@ module relay_ctrl #(
                 ST_RUN_HS: begin
                     hs_en  <= 1'b1;
                     rep_en <= 1'b0;
+                    forget <= 1'b0;
                     if (h_rx_sop) tmr <= 24'd0;
                     if (d_host_disc) begin
                         hs_en    <= 1'b0;
@@ -608,6 +627,7 @@ module relay_ctrl #(
                         tmr <= 24'd0;
                         if (h_ls == LS_SE0) begin
                             ng_tmr <= 24'd0;
+                            forget <= 1'b1;
                             st     <= ST_NG_DRST;
                         end else begin
                             st     <= ST_SU_DFS;

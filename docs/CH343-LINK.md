@@ -9,7 +9,7 @@ Windows, so nothing is installed. To the FPGA it is a plain 3.3 V UART.
 
     second PC <--USB--> CH343 module <--UART, PMOD A--> FPGA: uart_link <--bytes--> command parser
 
-This is a different route from the one in `docs/INJECTION-DESIGN.md` (sections 5 and 8),
+This is a different route from the one in `docs/ADDING-INPUT-DESIGN.md` (sections 5 and 8),
 where the FPGA itself acts as the USB device on AUX. With a real CH343 the chip does all
 the USB work: its descriptors, its IDs and the driver binding are the chip's business,
 not the FPGA's. AUX stays free.

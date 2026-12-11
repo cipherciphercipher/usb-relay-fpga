@@ -28,7 +28,7 @@
 
 module cynthion_top #(
     parameter HS_ENABLE            = 1,
-    parameter integer HS_CUSHION   = 2,
+    parameter integer HS_WAIT      = 0,
     parameter integer ULPI_CLK_PHASE = 6,
     parameter integer ADV_HALF_PERIOD = 600000     // 10 ms at 60 MHz
 ) (
@@ -62,6 +62,14 @@ module cynthion_top #(
     output wire        target_c_vbus_en,
     output wire        target_a_discharge,
 
+`ifdef CTRL_UART
+    // PMOD A pins 1..4: CH343 serial module, the control link (docs/CH343-LINK.md)
+    input  wire        uart_rx,
+    output wire        uart_tx,
+    input  wire        uart_cts_n,
+    output wire        uart_rts_n,
+`endif
+
     // FPGA LEDs 0..5 (low = lit)
     output wire [5:0]  led_n,
 
@@ -69,11 +77,11 @@ module cynthion_top #(
     output wire [30:0] pseudo_vccio,
     output wire [19:0] pseudo_gnd
 );
-    wire [3:0] st;      // {activity, high speed, relay running, device attached}
+    wire [4:0] st;      // {fault, activity, high speed, relay running, device attached}
 
     usb_relay_top #(
         .HS_ENABLE(HS_ENABLE),
-        .HS_CUSHION(HS_CUSHION),
+        .HS_WAIT(HS_WAIT),
         .FORWARD_ULPI_CLK(1),
         .ULPI_CLK_PHASE(ULPI_CLK_PHASE),
         .PHY_RESET_ACTIVE_LOW(1)
@@ -83,6 +91,9 @@ module cynthion_top #(
         .h_ulpi_stp(ctl_stp),   .h_ulpi_clk(ctl_clk), .h_ulpi_rst(ctl_rst_n),
         .d_ulpi_data(tgt_data), .d_ulpi_dir(tgt_dir), .d_ulpi_nxt(tgt_nxt),
         .d_ulpi_stp(tgt_stp),   .d_ulpi_clk(tgt_clk), .d_ulpi_rst(tgt_rst_n),
+`ifdef CTRL_UART
+        .uart_rx(uart_rx), .uart_tx(uart_tx), .uart_cts_n(uart_cts_n), .uart_rts_n(uart_rts_n),
+`endif
         .led(st)
     );
 
@@ -104,8 +115,9 @@ module cynthion_top #(
     assign target_c_vbus_en   = 1'b0;
     assign target_a_discharge = 1'b0;
 
-    // LED0 attached, LED1 running, LED2 high speed, LED3 activity, LED4 "design loaded", LED5 off
-    assign led_n = ~{1'b0, 1'b1, st[3], st[2], st[1], st[0]};
+    // LED0 attached, LED1 running, LED2 high speed, LED3 activity, LED4 "design loaded",
+    // LED5 fault: a high-speed packet was dropped or ended as an error since power-up
+    assign led_n = ~{st[4], 1'b1, st[3], st[2], st[1], st[0]};
 
     assign pseudo_vccio = {31{1'b1}};
     assign pseudo_gnd   = {20{1'b0}};

@@ -277,6 +277,93 @@ def make_composite(name="combo", mps0=64):
 def mouse_report(buttons, dx, dy, wheel=0):
     return struct.pack("<Bhhb", buttons, dx, dy, wheel)
 
+
+# ---- a mouse with a horizontal scroll byte (Consumer page, AC Pan) behind the wheel ----
+# The stock mouse's report with one more byte: 7 bytes, 8 with a report ID in front.
+
+def mouse_pan_desc(report_id=0):
+    d = MOUSE_REPORT_DESC[:-2] + bytes([0x05, 0x0C, 0x0A, 0x38, 0x02, 0x95, 0x01, 0x81, 0x06,
+                                        0xC0, 0xC0])
+    if report_id:
+        d = d[:6] + bytes([0x85, report_id]) + d[6:]
+    return d
+
+
+def make_mouse_pan(low_speed=False, mps0=8, hs_capable=False, name="mouse-pan", interval=1,
+                   report_id=0):
+    desc = mouse_pan_desc(report_id)
+    dd = device_desc(bcd_usb=0x0110 if low_speed else 0x0200, mps0=mps0, pid=0x0004)
+    cd = config_desc([hid_interface(0, 0x81, len(desc), 2, mps=8,
+                                    interval=10 if low_speed else interval)])
+    q = None
+    if hs_capable:
+        q = struct.pack("<BBHBBBBBB", 10, 6, 0x0200, 0, 0, 0, 64, 1, 0)
+    f = UsbFunction(name, dd, cd, ("Sim", "Sim Mouse Pan"), {0: desc}, qualifier=q)
+    f.add_in_ep(1)
+    return f
+
+
+def mouse_pan_report(buttons, dx, dy, wheel=0, pan=0, report_id=0):
+    return (bytes([report_id]) if report_id else b"") + struct.pack("<Bhhbb", buttons, dx, dy, wheel, pan)
+
+
+def unpack_pan(r, report_id=0):
+    """(buttons, x, y, wheel, pan)"""
+    if report_id:
+        assert r[0] == report_id, r.hex()
+        r = r[1:]
+    return struct.unpack("<Bhhbb", r)
+
+
+# ---- a mouse with 12-bit X and Y packed into three bytes ----------------------------
+# 8 buttons, X in byte 1 and the low half of byte 2, Y in the high half of byte 2 and
+# byte 3, an 8-bit wheel: 5 bytes, 6 with a report ID in front.
+
+def mouse12_desc(report_id=0):
+    d = [0x05, 0x01, 0x09, 0x02, 0xA1, 0x01]
+    if report_id:
+        d += [0x85, report_id]
+    d += [0x09, 0x01, 0xA1, 0x00,
+          0x05, 0x09, 0x19, 0x01, 0x29, 0x08, 0x15, 0x00, 0x25, 0x01, 0x95, 0x08, 0x75, 0x01,
+          0x81, 0x02,
+          0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x01, 0xF8, 0x26, 0xFF, 0x07, 0x75, 0x0C,
+          0x95, 0x02, 0x81, 0x06,
+          0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
+          0xC0, 0xC0]
+    return bytes(d)
+
+
+def make_mouse12(low_speed=False, mps0=8, hs_capable=False, name="mouse12", interval=1,
+                 report_id=0):
+    desc = mouse12_desc(report_id)
+    dd = device_desc(bcd_usb=0x0110 if low_speed else 0x0200, mps0=mps0, pid=0x0003)
+    cd = config_desc([hid_interface(0, 0x81, len(desc), 2, mps=8,
+                                    interval=10 if low_speed else interval)])
+    q = None
+    if hs_capable:
+        q = struct.pack("<BBHBBBBBB", 10, 6, 0x0200, 0, 0, 0, 64, 1, 0)
+    f = UsbFunction(name, dd, cd, ("Sim", "Sim Mouse 12"), {0: desc}, qualifier=q)
+    f.add_in_ep(1)
+    return f
+
+
+def mouse12_report(buttons, dx, dy, wheel=0, report_id=0):
+    x, y = dx & 0xFFF, dy & 0xFFF
+    body = bytes([buttons & 0xFF, x & 0xFF, (x >> 8) | ((y & 0x0F) << 4), y >> 4, wheel & 0xFF])
+    return (bytes([report_id]) if report_id else b"") + body
+
+
+def unpack12(r, report_id=0):
+    """(buttons, x, y, wheel) of a packed 12-bit report, X and Y signed."""
+    if report_id:
+        assert r[0] == report_id, r.hex()
+        r = r[1:]
+    assert len(r) == 5, r.hex()
+    s12 = lambda v: v - 4096 if v & 0x800 else v
+    x = r[1] | ((r[2] & 0x0F) << 8)
+    y = (r[2] >> 4) | (r[3] << 4)
+    return r[0], s12(x), s12(y), r[4] - 256 if r[4] & 0x80 else r[4]
+
 from usbdevice import UsbDevice                 # noqa: E402  (transport lives there)
 
 FsLsDevice = UsbDevice
