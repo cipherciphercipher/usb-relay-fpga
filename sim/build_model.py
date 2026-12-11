@@ -12,7 +12,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-RTL = [ROOT / "rtl" / n for n in ("ulpi_port.v", "fsls_repeater.v", "hs_channel.v", "relay_ctrl.v", "usb_relay_core.v")]
+RTL = [ROOT / "rtl" / n for n in ("ulpi_port.v", "fsls_repeater.v", "fsls_add.v","hs_channel.v", "relay_ctrl.v", "usb_parser.v", "hid_desc.v", "hid_add_input.v",
+                              "usb_relay_core.v")]
 TB = ROOT / "sim" / "tb_wrap.v"
 BUILD = ROOT / "build"
 

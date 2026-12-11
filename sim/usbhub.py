@@ -198,7 +198,9 @@ class HubTreeDevice(UsbDevice):
         self.hub_delay_hs_bits = hub_delay_hs_bits
         self.ls_resp_bits = ls_resp_bits
         self.tt = {}
-        self.splits_seen = dict(start=0, complete=0, nyet=0)
+        self.mdata_every = 0            # every nth interrupt report comes back in two pieces
+        self._n_int = 0
+        self.splits_seen = dict(start=0, complete=0, nyet=0, mdata=0)
         self.pre_seen = 0
         self.port.alt_bit = LS_BIT
         self._bind(root)
@@ -372,6 +374,12 @@ class HubTreeDevice(UsbDevice):
                     func.stats["data"] += 1
                     func.in_acked(tok.ep)       # the translator acknowledges on the slow side
                     n = len(res[2])
+                    if sp.et == 3 and self.mdata_every and n >= 2:
+                        # a report that crosses a microframe boundary on the slow side:
+                        # the first piece comes back as MDATA, the rest as DATA0/1
+                        self._n_int += 1
+                        if self._n_int % self.mdata_every == 0:
+                            res = ("pieces", res[1], res[2], n // 2)
                 self.tt[key] = (res, sim.now + (70 + 10 * n) * slow)
                 if sp.et != 3:
                     yield from reply(trx.t_end, uc.handshake(uc.ACK))
@@ -395,9 +403,14 @@ class HubTreeDevice(UsbDevice):
             self.splits_seen["nyet"] += 1
             yield from reply(trx.t_end, uc.handshake(uc.NYET))
             return
-        del self.tt[key]
+        # the result stays until the next start-split: a host that did not get the
+        # answer asks again and is told the same
         res = st[0]
-        if isinstance(res, tuple):
+        if isinstance(res, tuple) and res[0] == "pieces":
+            self.splits_seen["mdata"] += 1
+            raw = uc.data(uc.MDATA, res[2][:res[3]])
+            self.tt[key] = (("data", res[1], res[2][res[3]:]), st[1])
+        elif isinstance(res, tuple):
             raw = uc.data(res[1], res[2])
         elif res is None:
             raw = uc.handshake(uc.ERR)          # the device did not answer the translator
@@ -419,7 +432,9 @@ class HubDriver:
         self._claimed = None
         self.free = list(range(1, 128))
         self.devs = {}              # address -> record
-        self.stats = dict(ssplit=0, csplit=0, nyet=0, pre=0, port_resets=0, removed=0)
+        self.stats = dict(ssplit=0, csplit=0, nyet=0, pre=0, port_resets=0, removed=0, missed=0)
+        self.miss_data = 0              # the host does not get the nth report from now: it asks again
+        self._n_data = 0
 
     # ---- low speed behind a full-speed hub: PRE --------------------------------------
     def _ls_send(self, raw):
@@ -542,6 +557,13 @@ class HubDriver:
             if rx.pkt.pid == uc.NYET:
                 self.stats["nyet"] += 1
                 continue
+            if et == 3 and rx.pkt.pid in (uc.DATA0, uc.DATA1) and self.miss_data:
+                self._n_data += 1
+                if self._n_data == self.miss_data:
+                    self.miss_data = self._n_data = 0
+                    self.stats["missed"] += 1
+                    errs += 1
+                    continue
             return rx.pkt
         return None
 
@@ -561,10 +583,14 @@ class HubDriver:
         elif not (yield from self._start(dev, 0, tok)):
             return "timeout"
         p = yield from self._complete(dev, et, tok)
+        head = b""
+        while p is not None and p.pid == uc.MDATA:          # more of it in the next microframe
+            head += p.payload
+            p = yield from self._complete(dev, et, tok)
         if p is None or p.pid == uc.ERR:
             return "timeout"
         if p.pid in (uc.DATA0, uc.DATA1):
-            return ("data", p.pid, p.payload)
+            return ("data", p.pid, head + p.payload)
         if p.pid == uc.NAK:
             h.naks += 1
             return "nak"

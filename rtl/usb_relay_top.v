@@ -22,11 +22,13 @@
 
 module usb_relay_top #(
     parameter HS_ENABLE            = 1,         // 0: never negotiate high speed
-    parameter integer HS_CUSHION   = 2,         // high-speed wait before re-transmitting, in 60 MHz
-                                                // clocks.  1 saves 16 bit times per round trip
+    parameter integer HS_WAIT      = 0,         // extra 60 MHz clocks before a high-speed packet is
+                                                // re-transmitted.  0 = none: it goes out on the
+                                                // clock edge it arrives
     parameter FORWARD_ULPI_CLK     = 1,
     parameter integer ULPI_CLK_PHASE = 6,       // 0..7, x 45 degrees of lag
     parameter PHY_RESET_ACTIVE_LOW = 1,
+    parameter CTRL_FLOW            = 0,         // control link: 1 = use RTS/CTS
     parameter [7:0] D_OTG_CTRL     = 8'h66      // device-side PHY: DrvVbus | DrvVbusExternal | pull-downs
 ) (
     input  wire       clk_in,
@@ -47,8 +49,20 @@ module usb_relay_top #(
     output wire       d_ulpi_clk,
     output wire       d_ulpi_rst,
 
-    // status: {activity, high speed, relay running, device attached}
-    output wire [3:0] led
+`ifdef CTRL_UART
+    // control link to the second PC: a CH343 serial module (rtl/ctrl_link.v).  Only in
+    // builds made with CTRL_UART defined (syn/build.py --ctrl); without it the relay
+    // has no command source and changes nothing.
+    input  wire       uart_rx,
+    output wire       uart_tx,
+    input  wire       uart_cts_n,
+    output wire       uart_rts_n,
+`endif
+
+    // status: {fault, activity, high speed, relay running, device attached}
+    // fault: a high-speed packet was not passed on whole (dropped, or ended as an error
+    // because the relay ran dry) at some point since reset.  It stays on.
+    output wire [4:0] led
 );
     // ---- clocks -----------------------------------------------------------------
     wire clk_fast, clk60, clk60_phy, locked;
@@ -127,11 +141,25 @@ module usb_relay_top #(
     wire       phy_rst;
     wire       st_attached, st_running, st_low_speed, st_high_speed;
     wire [1:0] st_dir;
+    wire [7:0] st_drop_down, st_drop_up;
+
+    wire [100:0] a_cmd;             // adding input: commands in, status out
+    wire [191:0] p_ep_table;        // the parser's endpoint table, for the control link
+    wire [29:0] a_stat;
+    // for the report stream to the PC (app_stream.v, inside the control link)
+    wire [52:0] x_ev;
+    wire [7:0]  x_data, p_rpt_data;
+    wire        p_rpt_byte, p_rpt_end, p_rpt_ok, p_desc_valid;
+    wire [5:0]  p_rpt_idx;
+    wire [1:0]  p_rpt_kind;
+    wire [2:0]  p_rpt_slot;
+    wire [53:0] p_mouse_map;
+    wire [39:0] p_stats;
 
     usb_relay_core #(
         .FAST_MULT(4),
         .HS_ENABLE(HS_ENABLE),
-        .HS_CUSHION(HS_CUSHION),
+        .HS_WAIT(HS_WAIT),
         .D_OTG_CTRL(D_OTG_CTRL)
     ) u_core (
         .clk60(clk60), .rst60(rst60), .clk_fast(clk_fast), .rst_fast(rst_fast),
@@ -142,8 +170,39 @@ module usb_relay_top #(
         .phy_rst(phy_rst),
         .st_attached(st_attached), .st_running(st_running), .st_low_speed(st_low_speed),
         .st_high_speed(st_high_speed), .st_dev_hs(),
-        .st_dir(st_dir), .st_ctrl(), .st_drop_down(), .st_drop_up()
+        .st_dir(st_dir), .st_ctrl(), .st_drop_down(st_drop_down), .st_drop_up(st_drop_up),
+        .p_ep_table(p_ep_table),
+        .p_rpt_byte(p_rpt_byte), .p_rpt_data(p_rpt_data), .p_rpt_idx(p_rpt_idx),
+        .p_rpt_kind(p_rpt_kind), .p_rpt_slot(p_rpt_slot), .p_rpt_end(p_rpt_end), .p_rpt_ok(p_rpt_ok),
+        .p_desc_valid(p_desc_valid), .p_mouse_map(p_mouse_map), .p_stats(p_stats),
+        .a_cmd(a_cmd), .a_stat(a_stat), .x_ev(x_ev), .x_data(x_data)
     );
+
+    // ---- adding input: where the commands come from ----------------------------------
+`ifdef CTRL_UART
+`ifdef APP_STREAM
+    localparam CTRL_STREAM = 1;     // with the app0 lane (syn/build.py --stream)
+`else
+    localparam CTRL_STREAM = 0;
+`endif
+`ifdef NO_MEDIUS
+    localparam CTRL_MEDIUS = 0;     // MAKCU text only (syn/build.py --no-medius)
+`else
+    localparam CTRL_MEDIUS = 1;
+`endif
+    ctrl_link #(.CLK_HZ(60000000), .FLOW(CTRL_FLOW), .STREAM(CTRL_STREAM),
+                .MEDIUS(CTRL_MEDIUS)) u_ctrl (
+        .clk(clk60), .rst(rst60),
+        .uart_rx(uart_rx), .uart_tx(uart_tx), .uart_cts_n(uart_cts_n), .uart_rts_n(uart_rts_n),
+        .dev_attached(st_attached), .ep_table(p_ep_table), .a_cmd(a_cmd), .a_stat(a_stat),
+        .hs(st_high_speed), .x_ev(x_ev), .x_data(x_data),
+        .r_byte(p_rpt_byte), .r_data(p_rpt_data), .r_idx(p_rpt_idx), .r_kind(p_rpt_kind),
+        .r_slot(p_rpt_slot), .r_end(p_rpt_end), .r_ok(p_rpt_ok),
+        .desc_valid(p_desc_valid), .mouse_map(p_mouse_map), .stats(p_stats)
+    );
+`else
+    assign a_cmd = 101'd0;      // no command source: nothing is changed
+`endif
 
     // ---- pins -------------------------------------------------------------------
     genvar i;
@@ -179,7 +238,11 @@ module usb_relay_top #(
         else if (|blink)    blink <= blink - 22'd1;
     end
 
-    assign led = {|blink, st_high_speed, st_running, st_attached};
+    reg fault = 1'b0;
+    always @(posedge clk60)
+        fault <= !rst60 && (|st_drop_down || |st_drop_up);
+
+    assign led = {fault, |blink, st_high_speed, st_running, st_attached};
 endmodule
 
 `default_nettype wire

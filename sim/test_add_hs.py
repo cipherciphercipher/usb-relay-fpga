@@ -1,0 +1,685 @@
+"""Adding input at high speed, through the whole relay (rtl/hid_add_input.v).
+
+A simulated host, the relay and a simulated high-speed mouse (or keyboard + mouse).
+Commands go in on the core's a_cmd port, as km_cmd will drive it.  The host checks every
+packet's CRC and data toggle like a real one, so a report it accepts is a valid one.
+
+Checked:
+  - movement, wheel, buttons and keys arrive in the device's own reports, added to what
+    the device sent
+  - every count of movement reaches the host exactly once: also when the device answers
+    NAK, when a report is damaged on the wire, and when the host's ACK is lost
+  - an idle device (it answers NAK): the relay answers the poll with a report of its
+    own, and the device's later reports are still accepted (DATA0/DATA1 kept in step)
+  - with nothing to add, every packet still passes unchanged (the relay's own checks)
+"""
+
+import random
+import struct
+
+import pytest
+
+from bench import MS, US
+from usbdev import make_mouse, make_composite, mouse_report
+import test_hs
+from test_parser import ParserTap, corrupt_sends, kbd_reports
+
+GAP = 125 * US
+
+
+class AddPort:
+    """Drives tb_wrap.add_in (hid_add_input's a_cmd) and reads add_out."""
+
+    def __init__(self, b):
+        self.dut = b.sim.dut
+        self.nx = self.dut.obj("add_in").next
+        self.levels = 0                 # buttons and axis locks: held until changed
+        self.sel = 0
+        self.cut = 0
+        self.q = []                     # one-clock commands
+        b.sim.clk60_fns.append(self._tick)
+
+    def _tick(self):
+        v = self.levels | self.sel | self.cut | (self.q.pop(0) if self.q else 0)
+        for i in range(4):
+            self.nx[i] = (v >> (32 * i)) & 0xFFFFFFFF
+
+    def move(self, x, y):
+        self.q.append(1 | (0 << 1) | ((x & 0xFFFF) << 4) | ((y & 0xFFFF) << 20))
+
+    def wheel(self, n):
+        self.q.append(1 | (1 << 1) | ((n & 0xFFFF) << 4))
+
+    def discard(self):
+        self.q.append(1 | (3 << 1))
+
+    def limit(self, max_step=16383):
+        """The most counts added to one report and axis (the max_step setting)."""
+        self.cut = (16383 - max_step) << 87
+
+    def buttons(self, on=0, off=0, lock=0, axis_lock=0):
+        self.levels = (on << 36) | (off << 41) | (lock << 46) | (axis_lock << 51)
+
+    def use(self, mouse=None, kbd=None):
+        """Choose the endpoint-table entry to add mouse / keyboard input to; None = the
+        first one found."""
+        self.sel = (((8 | mouse) if mouse is not None else 0) << 79) |                    (((8 | kbd) if kbd is not None else 0) << 83)
+
+    def key(self, action, usage):
+        """action: 1 press, 0 release, 3 block, 4 unblock, 5 release all, 6 unblock all."""
+        self.q.append((1 << 57) | (1 << 58) | (usage << 60) | (action << 76))
+
+    def stat(self):
+        v = self.dut.peek("add_out")
+        return dict(phys_btn=v & 31, moving=(v >> 5) & 1, changed=(v >> 6) & 0xFFFF,
+                    lost=(v >> 22) & 0xFF)
+
+
+def unpack(r):
+    return struct.unpack("<Bhhb", r)
+
+
+def totals(reports):
+    t = [unpack(r) for r in reports]
+    return sum(x[1] for x in t), sum(x[2] for x in t), sum(x[3] for x in t)
+
+
+def mouse_bench(seed):
+    b = test_hs.hs_bench(seed=seed, func=make_mouse(hs_capable=True, mps0=64))
+    b.sim.at(3 * MS, b.dev.plug)
+    return b, AddPort(b)
+
+
+def send(b, reports, ep=1):
+    """Generator: the device sends these reports; returns what the host received."""
+    for r in reports:
+        b.func.queue(ep, r)
+    return (yield from b.host.poll(1, ep, len(reports), GAP))
+
+
+def poll1(b, ep=1):
+    """Generator: poll until the host has accepted one report; returns it."""
+    return (yield from b.host.poll(1, ep, 1, GAP))[0]
+
+
+def drain(b, ep=1):
+    """Generator: poll until the device has nothing left to send; returns what the host
+    accepted on the way (the device's reports and any the relay made itself)."""
+    got = []
+    while b.func.in_q[ep]:
+        got.append((yield from poll1(b, ep)))
+        yield 5 * US                                # let the device see the ACK
+        assert len(got) < 2000
+    return got
+
+
+def test_nothing_to_add_changes_nothing(record):
+    """The adding-input logic is in the path but idle: the relay's own checks (every
+    packet passed on unchanged and on time) still hold."""
+    b, add = mouse_bench(41)
+    sent = [mouse_report(i & 7, i, -i, i % 3) for i in range(1, 31)]
+
+    def go():
+        yield from test_hs.bring_up(b)
+        assert (yield from send(b, sent)) == sent
+
+    b.run(go(), 800 * MS)
+    assert add.stat()["changed"] == 0
+    test_hs.finish(b, record)
+
+
+def test_move_wheel_and_buttons(record):
+    b, add = mouse_bench(42)
+    out = {}
+
+    def go():
+        yield from test_hs.bring_up(b)
+        first = [mouse_report(0, 1, 1)] * 3
+        assert (yield from send(b, first)) == first          # the length is learned here
+
+        add.move(100, -50)
+        yield 50 * US
+        got = yield from send(b, [mouse_report(0, 3, 4)] * 6)
+        assert unpack(got[0]) == (0, 103, -46, 0), unpack(got[0])
+        assert got[1:] == [mouse_report(0, 3, 4)] * 5         # taken once, not again
+        assert not add.stat()["moving"]
+
+        add.wheel(-2)
+        add.move(-7, 9)
+        add.move(-1, 1)                                       # three commands, one report
+        yield 50 * US
+        got = yield from send(b, [mouse_report(0, 0, 0, 1)] * 2)
+        assert unpack(got[0]) == (0, -8, 10, -1) and unpack(got[1]) == (0, 0, 0, 1)
+
+        # more than one report can carry: spread over several, 16383 a time
+        add.move(20000, -20000)
+        add.move(20000, -20000)
+        yield 50 * US
+        got = yield from send(b, [mouse_report(0, 10, -10)] * 5)
+        assert [unpack(r)[1] for r in got] == [16393, 16393, 7244, 10, 10]
+        assert [unpack(r)[2] for r in got] == [-16393, -16393, -7244, -10, -10]
+
+        # buttons: left held down for the device, right (which the device holds) blocked
+        add.buttons(on=0b00001, lock=0b00010)
+        yield 50 * US
+        got = yield from send(b, [mouse_report(0b00010, 2, 2), mouse_report(0b10110, 0, 0)])
+        assert [unpack(r)[0] for r in got] == [0b00001, 0b10101]
+        assert unpack(got[0])[1:] == (2, 2, 0)
+        add.buttons()
+        yield 50 * US
+        got = yield from send(b, [mouse_report(0b00010, 5, 5)])
+        assert unpack(got[0]) == (0b00010, 5, 5, 0)
+
+        # an axis locked both ways: the device's own X is dropped, added X still goes out
+        add.buttons(axis_lock=0b000011)
+        add.move(20, 20)
+        yield 50 * US
+        got = yield from send(b, [mouse_report(0, 300, 300), mouse_report(0, -300, 7)])
+        assert [unpack(r)[1:3] for r in got] == [(20, 320), (0, 7)]
+        add.buttons()
+
+        # discard: what is still waiting is dropped
+        add.move(5000, 5000)
+        add.discard()
+        yield 50 * US
+        got = yield from send(b, [mouse_report(0, 1, 1)])
+        assert unpack(got[0]) == (0, 1, 1, 0)
+        out["stat"] = add.stat()
+
+    b.run(go(), 800 * MS)
+    s = out["stat"]
+    assert s["lost"] == 0 and s["changed"] >= 8, s
+    assert b.host.crc_errors == 0
+    assert b.status()["drop_up"] == 0 and b.status()["drop_down"] == 0
+    record(speed="hs", reports_changed=s["changed"])
+
+
+def test_every_count_arrives_once_despite_naks_damage_and_lost_acks(record):
+    """The mouse NAKs twice before every report.  Movement is added all the way through,
+    so some of it goes into the mouse's reports and some into reports the relay makes in
+    place of a NAK.  One report is damaged on the wire between mouse and relay (bad CRC
+    at the host), and two of the host's ACKs are damaged.  The host must end up with
+    exactly the mouse's own movement plus everything that was added."""
+    b, add = mouse_bench(43)
+    n = 24
+    own = [mouse_report(0, i, -2 * i, 0) for i in range(1, n + 1)]
+    added = [(7 * i, -3 * i) for i in range(1, n + 1)]
+    out = {}
+
+    def go():
+        yield from test_hs.bring_up(b)
+        first = [mouse_report(0, 1, 1)] * 2
+        assert (yield from send(b, first)) == first
+        b.func.int_naks = 2
+        corrupt_sends(b.dev.hsport, "data", 5)
+        corrupt_sends(b.host.hsport, "ack", 11)
+        corrupt_sends(b.host.hsport, "ack", 12)
+        got = []
+        for r, (ax, ay) in zip(own, added):
+            add.move(ax, ay)
+            if len(got) % 5 == 4:
+                add.move(1, 1)
+                add.move(-1, -1)
+            b.func.queue(1, r)
+            got += yield from drain(b)
+        # whatever is still waiting goes out in the next reports
+        b.func.int_naks = 0
+        got += yield from send(b, [mouse_report(0, 0, 0)] * 3)
+        out["got"] = got
+        out["stat"] = add.stat()
+
+    b.run(go(), 800 * MS)
+    x, y, _ = totals(out["got"])
+    assert x == sum(unpack(r)[1] for r in own) + sum(a for a, _ in added)
+    assert y == sum(unpack(r)[2] for r in own) + sum(a for _, a in added)
+    assert b.host.crc_errors == 1 and b.func.stats["retry"] >= 1
+    assert not out["stat"]["moving"]
+    assert len(out["got"]) > n + 5                      # some were made by the relay
+    record(speed="hs", reports_changed=out["stat"]["changed"], reports_lost=out["stat"]["lost"])
+
+
+def test_keyboard_and_mouse_on_one_device(record):
+    """Composite device: keys go into the keyboard's reports (endpoint 1), movement into
+    the first mouse's (endpoint 2); the second mouse interface (endpoint 3) is left alone."""
+    b = test_hs.hs_bench(seed=44, func=make_composite())
+    b.sim.at(3 * MS, b.dev.plug)
+    add = AddPort(b)
+    tap = ParserTap(b)
+    keys = kbd_reports(4)
+
+    def go():
+        yield from test_hs.bring_up(b)
+        k = tap.read()["klayout"]
+        assert (k["known"], k["mod_ok"], k["keys_off"], k["n_keys"]) == (1, 1, 2, 6), k
+        for ep, r in ((1, bytes(8)), (2, mouse_report(0, 1, 1)), (3, mouse_report(0, 1, 1))):
+            assert (yield from send(b, [r] * 2, ep)) == [r] * 2
+
+        add.key(1, 0x1A)                # W down
+        add.key(1, 0xE1)                # left shift down
+        add.key(3, 0x04)                # A blocked
+        add.move(11, -11)
+        yield 50 * US
+        got = yield from send(b, [bytes([0x01, 0, 0x04, 0x07, 0, 0, 0, 0])], 1)
+        assert got == [bytes([0x03, 0, 0x1A, 0x07, 0, 0, 0, 0])], got[0].hex()
+        got = yield from send(b, [mouse_report(0, 1, 1)], 3)
+        assert got == [mouse_report(0, 1, 1)]
+        got = yield from send(b, [mouse_report(0, 1, 1)], 2)
+        assert unpack(got[0]) == (0, 12, -10, 0)
+
+        add.key(0, 0x1A)
+        add.key(5, 0)
+        add.key(6, 0)
+        yield 50 * US
+        assert (yield from send(b, keys, 1)) == keys
+
+    b.run(go(), 800 * MS)
+    assert b.host.crc_errors == 0
+    record(speed="hs", reports_changed=add.stat()["changed"])
+
+
+def test_idle_mouse_relay_answers_the_poll(record):
+    """The mouse has nothing to send.  Added movement and button changes still reach the
+    host, in reports the relay makes.  The mouse's own reports before, between and after
+    are accepted too: the host never sees a repeat or a gap in the DATA0/DATA1 order,
+    and the mouse never has to send anything twice."""
+    b, add = mouse_bench(45)
+    out = {}
+
+    def go():
+        yield from test_hs.bring_up(b)
+        first = [mouse_report(0b00100, 1, 1), mouse_report(0b00100, 2, 2)]   # middle held
+        assert (yield from send(b, first)) == first
+
+        add.move(50, -30)
+        yield 30 * US
+        assert unpack((yield from poll1(b))) == (0b00100, 50, -30, 0)   # buttons as last seen
+        add.wheel(3)
+        yield 30 * US
+        assert unpack((yield from poll1(b))) == (0b00100, 0, 0, 3)
+
+        # the mouse's own report after an odd number of made ones
+        r = mouse_report(0, 7, -7, 1)
+        assert (yield from send(b, [r])) == [r]
+
+        # more than one report can carry
+        add.move(20000, -5)
+        add.move(20000, 0)
+        yield 30 * US
+        got = []
+        for _ in range(3):
+            got.append(unpack((yield from poll1(b))))
+        assert [g[1] for g in got] == [16383, 16383, 7234] and [g[2] for g in got] == [-5, 0, 0]
+
+        # a button pressed and released with the mouse idle
+        add.buttons(on=0b00001)
+        yield 30 * US
+        assert unpack((yield from poll1(b))) == (0b00001, 0, 0, 0)
+        add.buttons()
+        yield 30 * US
+        assert unpack((yield from poll1(b))) == (0, 0, 0, 0)
+
+        # the mouse wakes up in the middle of added movement
+        mine = [mouse_report(0, i, i) for i in range(1, 9)]
+        total = [0, 0]
+        got = []
+        for i, r in enumerate(mine):
+            add.move(3, -2)
+            total[0] += 3
+            total[1] -= 2
+            yield 30 * US
+            if i % 3 != 1:
+                b.func.queue(1, r)
+            got += yield from drain(b)
+            if i % 3 == 1:
+                got.append((yield from poll1(b)))
+        b.func.queue(1, mine[1])
+        b.func.queue(1, mine[4])
+        b.func.queue(1, mine[7])
+        got += yield from drain(b)
+        x, y, _ = totals(got)
+        assert (x, y) == (sum(range(1, 9)) + total[0], sum(range(1, 9)) + total[1])
+        out["stat"] = add.stat()
+
+    b.run(go(), 800 * MS)
+    assert b.host.crc_errors == 0
+    assert b.func.stats["retry"] == 0                   # the mouse never sent a report twice
+    assert out["stat"]["lost"] == 0 and not out["stat"]["moving"]
+    assert b.status()["drop_up"] == 0 and b.status()["drop_down"] == 0
+    record(speed="hs", reports_changed=out["stat"]["changed"])
+
+
+def test_idle_mouse_lost_ack_of_a_made_report(record):
+    """The host's ACK for a report the relay made is damaged.  The relay cannot know
+    whether the host took the report, so it offers the same report again before
+    anything else, and keeps that poll from the mouse.  The movement arrives once, and
+    a report the mouse has ready in the meantime is not lost."""
+    b, add = mouse_bench(46)
+    out = {}
+
+    def go():
+        yield from test_hs.bring_up(b)
+        first = [mouse_report(0, 1, 1)] * 2
+        assert (yield from send(b, first)) == first
+        got = []
+        for k in range(1, 7):
+            corrupt_sends(b.host.hsport, "ack", 1)       # the next ACK the host sends
+            add.move(10 * k, -k)
+            yield 30 * US
+            got.append((yield from poll1(b)))            # made report; its ACK is lost
+            r = mouse_report(0, 100, 100)                # the mouse has a report ready
+            b.func.queue(1, r)
+            got += yield from drain(b)
+        got += yield from send(b, [mouse_report(0, 0, 0)] * 2)
+        out["got"] = got
+        out["stat"] = add.stat()
+
+    b.run(go(), 800 * MS)
+    x, y, _ = totals(out["got"])
+    assert (x, y) == (600 + 10 * 21, 600 - 21)
+    assert b.func.stats["retry"] == 0
+    assert not out["stat"]["moving"]
+    record(speed="hs", reports_changed=out["stat"]["changed"])
+
+
+def test_idle_keyboard_key_press_and_release(record):
+    """Composite device, nothing being typed: a key added from outside reaches the host
+    in a keyboard report the relay makes, and so does its release."""
+    b = test_hs.hs_bench(seed=47, func=make_composite())
+    b.sim.at(3 * MS, b.dev.plug)
+    add = AddPort(b)
+
+    def go():
+        yield from test_hs.bring_up(b)
+        held = bytes([0x02, 0, 0x09, 0, 0, 0, 0, 0])             # shift + F on the keyboard
+        for ep, r in ((1, held), (2, mouse_report(0, 1, 1))):
+            assert (yield from send(b, [r] * 2, ep)) == [r] * 2
+        add.key(1, 0x1A)                                         # W down
+        yield 30 * US
+        assert (yield from poll1(b, 1)) == bytes([0x02, 0, 0x09, 0x1A, 0, 0, 0, 0])
+        add.key(1, 0xE0)                                         # ctrl down
+        yield 30 * US
+        assert (yield from poll1(b, 1)) == bytes([0x03, 0, 0x09, 0x1A, 0, 0, 0, 0])
+        add.key(5, 0)                                            # release everything added
+        yield 30 * US
+        assert (yield from poll1(b, 1)) == held
+        # the keyboard's own next report, after three made ones
+        nxt = bytes([0, 0, 0x04, 0, 0, 0, 0, 0])
+        assert (yield from send(b, [nxt], 1)) == [nxt]
+        # the mouse endpoint of the same device is not disturbed
+        r = mouse_report(0, 5, 5)
+        assert (yield from send(b, [r], 2)) == [r]
+
+    b.run(go(), 800 * MS)
+    assert b.host.crc_errors == 0 and b.func.stats["retry"] == 0
+    record(speed="hs", reports_changed=add.stat()["changed"])
+
+
+def test_two_mice_behind_a_hub_choose_which(record):
+    """Two high-speed mice behind a high-speed hub.  Added movement goes to the first
+    mouse found until one is chosen; then to the chosen one, and only to it.  Choosing
+    the other one in the middle, after the relay has answered polls itself, must not
+    cost either mouse a report."""
+    import test_hub
+    farm = test_hub.Farm()
+    b = test_hub.make_bench("hs", farm, seed=48)
+    mice = [farm.mk("hs"), farm.mk("hs")]
+    for port, m in enumerate(mice, 1):
+        b.dev.plug(b.root, port, m)
+    b.sim.at(2 * MS, b.dev.plug)
+    add = AddPort(b)
+    out = {}
+
+    def go():
+        host = b.host
+        hd = yield from test_hub.bring_up(b)
+        recs = [hd.devs[m.func.addr] for m in mice]
+        for m, rec in zip(mice, recs):
+            assert rec["link"] == "hs"
+            rd = yield from host.get_descriptor(rec["target"], 0x22, 0, len(m.func.hid_reports[0]),
+                                                recipient=0x81, widx=0)
+            assert rd == ("ok", m.func.hid_reports[0])
+
+        def real(i, r):                     # mouse i sends r; what the host gets
+            mice[i].func.queue(1, r)
+            got = yield from host.poll(recs[i]["target"], 1, 1, GAP, max_polls=40)
+            yield 5 * US
+            return unpack(got[0])
+
+        def made(i):                        # mouse i is idle; the relay's own report
+            got = yield from host.poll(recs[i]["target"], 1, 1, GAP, max_polls=40)
+            return unpack(got[0])
+
+        def quiet(i):                       # mouse i is idle and nothing is made for it
+            n = host.naks
+            try:
+                got = yield from host.poll(recs[i]["target"], 1, 1, GAP, max_polls=6)
+            except Exception:
+                got = []
+            assert got == [] and host.naks >= n + 6, got
+
+        for i in (0, 1):
+            for k in (1, 2):
+                assert (yield from real(i, mouse_report(0, k, k))) == (0, k, k, 0)
+
+        # where the parser put them
+        v = b.sim.dut.peek("parser_out") >> 302
+        slot = {}
+        for e in range(8):
+            ent = (v >> (24 * e)) & 0xFFFFFF
+            if ent >> 23 and (ent >> 20) & 3 == 2:
+                slot[(ent >> 13) & 0x7F] = e
+        s0, s1 = slot[mice[0].func.addr], slot[mice[1].func.addr]
+        first = 0 if s0 < s1 else 1         # "first found" = lowest entry
+        other = 1 - first
+
+        # nothing chosen: the first one found gets it
+        add.move(11, -3)
+        yield 30 * US
+        yield from quiet(other)
+        assert (yield from made(first)) == (0, 11, -3, 0)
+        assert (yield from real(other, mouse_report(1, 5, 5))) == (1, 5, 5, 0)
+
+        # choose the other one.  The first has had one made report, so its DATA0/DATA1
+        # order is one step off the host's: its next own report must still arrive.
+        add.use(mouse=(s0, s1)[other])
+        yield 30 * US
+        assert (yield from real(first, mouse_report(2, 7, 7))) == (2, 7, 7, 0)
+        assert (yield from real(other, mouse_report(1, 1, 1))) == (1, 1, 1, 0)
+        add.move(20, 20)
+        yield 30 * US
+        yield from quiet(first)
+        assert (yield from made(other)) == (1, 20, 20, 0)
+        add.move(1, 2)
+        yield 30 * US
+        assert (yield from real(other, mouse_report(0, 10, 10))) == (0, 11, 12, 0)
+        assert (yield from real(first, mouse_report(0, 9, 9))) == (0, 9, 9, 0)
+
+        # and back, several times, with made reports in between
+        for k in range(1, 6):
+            i = (first, other)[k & 1]
+            add.use(mouse=(s0, s1)[i])
+            yield 30 * US
+            for j in (0, 1):
+                assert (yield from real(j, mouse_report(0, k, -k))) == (0, k, -k, 0)
+            add.move(k, k)
+            yield 30 * US
+            yield from quiet(1 - i)
+            assert (yield from made(i)) == (0, k, k, 0)
+
+        # A mouse that is chosen while it sits still needs no report of its own first:
+        # the relay has watched it all along.  Its held button stays held.
+        chosen = (first, other)[5 & 1]
+        idle = 1 - chosen
+        assert (yield from real(idle, mouse_report(1, 2, 2))) == (1, 2, 2, 0)
+        for k in range(1, 6):
+            chosen, idle = idle, chosen
+            add.use(mouse=(s0, s1)[chosen])
+            add.move(k, -k)
+            yield 30 * US
+            yield from quiet(idle)
+            want_btn = 1 if chosen == (1 - (first, other)[5 & 1]) else 0
+            assert (yield from made(chosen)) == (want_btn, k, -k, 0), k
+        out["switches_without_a_report"] = 5
+        for j in (0, 1):
+            assert (yield from real(j, mouse_report(0, 3, 3))) == (0, 3, 3, 0)
+        out["stat"] = add.stat()
+
+    b.run(go(), 3000 * MS)
+    assert b.host.crc_errors == 0
+    assert all(m.func.stats["retry"] == 0 for m in mice)
+    assert out["stat"]["lost"] == 0 and not out["stat"]["moving"]
+    record(speed="hs", reports_changed=out["stat"]["changed"])
+
+
+# ---- two mice whose reports are laid out differently ----------------------------------
+
+class TwoMice:
+    """Two high-speed mice behind a high-speed hub: the stock one (buttons, 16-bit X and
+    Y, wheel) and one with a report ID in front and a horizontal scroll byte behind."""
+
+    def __init__(self, seed):
+        import test_hub
+        from usbhub import Node
+        from usbdev import make_mouse_pan
+        self.test_hub = test_hub
+        farm = test_hub.Farm()
+        self.b = b = test_hub.make_bench("hs", farm, seed=seed)
+        plain = farm.mk("hs")
+        farm.n += 1
+        pf = make_mouse_pan(mps0=64, hs_capable=True, name="hs-pan", report_id=3)
+        pf.dev_desc = pf.dev_desc[:12] + struct.pack("<H", farm.n) + pf.dev_desc[14:]
+        pan = Node(pf, "fs", hs_capable=True)
+        pan.kind = "hs"
+        self.mice = [plain, pan]
+        for port, m in enumerate(self.mice, 1):
+            b.dev.plug(b.root, port, m)
+        b.sim.at(2 * MS, b.dev.plug)
+        self.add = AddPort(b)
+
+    def rep(self, i, btn, x, y, wh=0, pan=0):
+        from usbdev import mouse_pan_report
+        return mouse_pan_report(btn, x, y, wh, pan, report_id=3) if i else mouse_report(btn, x, y, wh)
+
+    def fields(self, i, r):
+        """(buttons, x, y, wheel, pan); pan 0 for the stock mouse."""
+        from usbdev import unpack_pan
+        return unpack_pan(r, 3) if i else unpack(r) + (0,)
+
+    def bring_up(self, order):
+        """Generator.  The host reads the two report descriptors in this order."""
+        b, host = self.b, self.b.host
+        hd = yield from self.test_hub.bring_up(b)
+        self.recs = [hd.devs[m.func.addr] for m in self.mice]
+        for i in order:
+            m, rec = self.mice[i], self.recs[i]
+            assert rec["link"] == "hs"
+            rd = yield from host.get_descriptor(rec["target"], 0x22, 0, len(m.func.hid_reports[0]),
+                                                recipient=0x81, widx=0)
+            assert rd == ("ok", m.func.hid_reports[0])
+        for k in (1, 2):
+            for i in (0, 1):
+                assert (yield from self.real(i, self.rep(i, 0, k, k))) == self.rep(i, 0, k, k)
+        v = b.sim.dut.peek("parser_out") >> 302
+        slot = {}
+        for e in range(8):
+            ent = (v >> (24 * e)) & 0xFFFFFF
+            if ent >> 23 and (ent >> 20) & 3 == 2:
+                slot[(ent >> 13) & 0x7F] = e
+        self.slots = [slot[m.func.addr] for m in self.mice]
+
+    def real(self, i, r):
+        """Generator: mouse i sends r; returns what the host gets."""
+        self.mice[i].func.queue(1, r)
+        got = yield from self.b.host.poll(self.recs[i]["target"], 1, 1, GAP, max_polls=40)
+        yield 5 * US
+        return got[0]
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["id_mouse_read_last", "plain_mouse_read_last"])
+def test_two_mice_with_different_layouts_behind_a_hub(order, record):
+    """Each mouse keeps the layout read from its own report descriptor, so what is added
+    to the chosen one lands in the right bytes, whichever descriptor the host read last,
+    and the other one's reports pass unchanged."""
+    t = TwoMice(49 + order[0])
+    b, add = t.b, t.add
+    out = {}
+
+    def go():
+        yield from t.bring_up(order)
+        for n, which in enumerate((0, 1, 0, 1, 1, 0)):
+            add.use(mouse=t.slots[which])
+            yield 60 * US
+            add.move(7 + n, -9)
+            add.wheel(2)
+            yield 30 * US
+            got = yield from t.real(which, t.rep(which, 1, 100, 100, 1, which))
+            assert t.fields(which, got) == (1, 107 + n, 91, 3, which), got.hex()
+            # buttons 3: the first byte of the stock mouse's report then looks like the
+            # other one's report ID
+            r = t.rep(1 - which, 3, 5, 5, 0, 1 - which)
+            assert (yield from t.real(1 - which, r)) == r
+        out["stat"] = add.stat()
+
+    b.run(go(), 1500 * MS)
+    assert b.host.crc_errors == 0
+    record(speed="hs", reports_changed=out["stat"]["changed"])
+
+
+def test_another_mouse_chosen_at_any_moment(record):
+    """The mouse to add to is changed every few clocks, at random, while both mice send
+    reports: also between the host's poll and the report, and in the middle of one.  A
+    report must never be changed half by one layout and half by the other (it would
+    still have a good CRC): every field that nothing was added to arrives as it was
+    sent, and every count of added movement arrives exactly once."""
+    t = TwoMice(53)
+    b, add = t.b, t.add
+    rng = random.Random(53)
+    st = dict(on=False, left=0, cur=0, switches=0)
+    out = {}
+
+    def tick():
+        if not st["on"]:
+            return
+        st["left"] -= 1
+        if st["left"] <= 0:
+            st["left"] = rng.choice((3, 5, 8, 13, 30, 80, 200, 600))
+            st["cur"] ^= 1
+            st["switches"] += 1
+            add.use(mouse=t.slots[st["cur"]])
+    b.sim.clk60_fns.append(tick)
+
+    def go():
+        yield from t.bring_up((0, 1))
+        sx = sy = n_rep = 0
+        moved_x = moved_y = 0
+        st["on"] = True
+        for n in range(150):
+            dx, dy = rng.randrange(-40, 41), rng.randrange(-40, 41)
+            add.move(dx, dy)
+            moved_x += dx
+            moved_y += dy
+            for i in rng.sample((0, 1), 2):
+                btn, pan = rng.randrange(8), rng.randrange(-5, 6) if i else 0
+                got = yield from t.real(i, t.rep(i, btn, 10, -10, 1, pan))
+                f = t.fields(i, got)
+                assert (f[0], f[3], f[4]) == (btn, 1, pan), (n, i, got.hex())
+                sx += f[1] - 10
+                sy += f[2] + 10
+                n_rep += 1
+        st["on"] = False
+        yield 60 * US
+        for _ in range(40):                 # what is still waiting goes out now
+            if not add.stat()["moving"]:
+                break
+            i = st["cur"]
+            f = t.fields(i, (yield from t.real(i, t.rep(i, 0, 10, -10))))
+            sx += f[1] - 10
+            sy += f[2] + 10
+        assert not add.stat()["moving"]
+        assert (sx, sy) == (moved_x, moved_y), (sx, sy, moved_x, moved_y)
+        out.update(stat=add.stat(), reports=n_rep, switches=st["switches"])
+
+    b.run(go(), 3000 * MS)
+    assert b.host.crc_errors == 0
+    record(speed="hs", reports=out["reports"], endpoint_changes=out["switches"],
+           reports_changed=out["stat"]["changed"], reports_lost=out["stat"]["lost"])

@@ -86,6 +86,10 @@ class UlpiPhy:
         self.tx_cmd = 0
         self.tx_tail = 0
         self.tx_sof = False
+        # adding faults for tests: {byte index: extra clocks from that byte on},
+        # applied to the next packet received.  A real PHY cannot do this (bytes
+        # arrive at the wire's rate); it is here to make the relay run dry.
+        self.hs_rx_stall_next = None
 
         bus.listeners.append(self._on_bus)
         bus.hs_listeners.append(self._on_hs)
@@ -513,11 +517,14 @@ class UlpiPhy:
             return
         c = uc.StuffCounter()
         avail = []
-        for b in raw:
+        stall, self.hs_rx_stall_next = self.hs_rx_stall_next or {}, None
+        extra = 0
+        for i, b in enumerate(raw):
             c.add(b)
-            avail.append(t_start + (32 + c.bits) * bit + self.hs_rx_delay * T60)
-        self.hs_rxq.append(dict(raw=raw, avail=avail, i=0, t_end=t_start + dur, error=error,
-                                endcmd=False))
+            extra += stall.get(i, 0)
+            avail.append(t_start + (32 + c.bits) * bit + (self.hs_rx_delay + extra) * T60)
+        self.hs_rxq.append(dict(raw=raw, avail=avail, i=0, t_end=t_start + dur + extra * T60,
+                                error=error, endcmd=False))
         self.hs_squelch_until = max(self.hs_squelch_until, t_start + dur)
         self.hs_rx_count += 1
 

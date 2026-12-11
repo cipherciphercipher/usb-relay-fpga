@@ -8,6 +8,14 @@ The host enumerates and uses the device through the FPGA. Every packet crosses i
 directions unchanged - tokens, data, ACK, NAK, STALL, NYET - at low, full and high speed.
 The FPGA never answers for the device and never polls it.
 
+On top of that, mouse and keyboard input can be added from a second computer: reports
+are changed as they pass, and when the device has nothing to send the relay answers the
+poll with a report of its own. That covers a high-speed device and a full- or low-speed
+device behind a high-speed hub, and a full- or low-speed mouse plugged straight in
+(movement, wheel, horizontal scroll and buttons; keyboards plugged straight in are not
+covered). With nothing to add, every packet is still passed through unchanged. See
+docs/ADDING-INPUT-DESIGN.md for what is and is not built.
+
 Status: proven in simulation and in place-and-route. **Not yet run on hardware** (no board,
 no pin-out yet).
 
@@ -16,7 +24,9 @@ no pin-out yet).
 | [docs/REPORT.md](docs/REPORT.md) | the short, plain-language report: what was built, what is proven, what is not |
 | [docs/TECHNICAL.md](docs/TECHNICAL.md) | the full technical report |
 | [docs/RESULTS.md](docs/RESULTS.md) | every test with its measured numbers |
-| [docs/INJECTION-DESIGN.md](docs/INJECTION-DESIGN.md) | plan only, not built: input injection and the WinUSB control interface on AUX |
+| [docs/ADDING-INPUT-DESIGN.md](docs/ADDING-INPUT-DESIGN.md) | adding mouse and keyboard input: what is built (simulation only) and what is not |
+| [docs/KM-COMMANDS.md](docs/KM-COMMANDS.md) | the command list (MAKCU / Medius style) |
+| [docs/APPS.md](docs/APPS.md) | the two PC programs in `apps/` (Rust) |
 | [docs/CH343-LINK.md](docs/CH343-LINK.md) | control link over a CH343 serial chip (built-in Windows driver): simulation and place-and-route only |
 
 ## Layout
@@ -25,12 +35,19 @@ no pin-out yet).
 |---|---|
 | `rtl/usb_relay_core.v` | the relay, technology independent (wires the four modules below together) |
 | `rtl/fsls_repeater.v` | full/low-speed path: line-state repeater, 240 MHz |
-| `rtl/hs_channel.v` | high-speed path: byte cut-through between the PHYs |
+| `rtl/fsls_add.v` | adding mouse input to a full/low-speed mouse plugged straight in, 60 MHz |
+| `rtl/hs_channel.v` | high-speed path: byte cut-through between the PHYs, each byte passed on at the clock edge that samples it |
 | `rtl/relay_ctrl.v` | port controller: attach, speed, reset, chirp, suspend, unplug |
 | `rtl/ulpi_port.v` | ULPI link for one PHY |
 | `rtl/usb_relay_top.v` | ECP5 wrapper: PLL, pins, reset |
 | `rtl/cynthion_top.v` | the relay on a Cynthion r1.4: CONTROL to the PC, TARGET-A to the device |
 | `rtl/uart_link.v` | UART link to a CH343 USB-to-serial module on PMOD A: byte streams for the command parser, FIFOs, RTS/CTS, MAKCU baud switch |
+| `rtl/usb_parser.v`, `rtl/hid_desc.v` | read-only tap: finds the mouse and keyboard endpoints and their report layout from the descriptors as they pass |
+| `rtl/hid_add_input.v` | adding input at high speed: changes reports as they pass, answers polls for an idle device |
+| `rtl/km_cmd.v`, `rtl/curve_render.v` | command decoder (MAKCU text, Medius frames) and movement spread over time |
+| `rtl/app_stream.v` | tells the PC program what passed and what was added (frames on the same serial port). Simulated; fits the board with the decoder (docs/APPS.md) |
+| `rtl/ctrl_link.v` | joins the serial port, the decoder, the renderer and the stream; built in with `syn/build.py --cynthion --ctrl` (add `--stream` for the stream) |
+| `apps/` | the two PC programs (Rust) |
 | `host/ch343_link.py` | second-PC helper for the CH343 link (pyserial): list ports, baud switch, echo test |
 | `syn/cynthion_uart_check.v`, `syn/build_uart.py` | place-and-route check: the relay plus the link on PMOD A, looped back |
 | `syn/cynthion_r1_4.lpf` | Cynthion r1.4 pins (generated and checked by `syn/make_cynthion_lpf.py`) |
@@ -86,8 +103,16 @@ try `--phase 5` first, then the default (6).
 The two chips are the same die, but a bit-stream carries the chip's ID and is refused by
 the other one, so build for the part that is actually fitted. The board's USB3343 PHYs
 support 6-pin FS/LS serial mode (USB334x data sheet, section 6.6) and take their 60 MHz
-clock from the FPGA. LEDs: 0 device attached, 1 relay running, 2 high speed, 3 activity,
-4 design loaded.
+clock from the FPGA.
+
+| LED | Meaning |
+|---|---|
+| 0 | device attached |
+| 1 | relay running |
+| 2 | high speed |
+| 3 | activity |
+| 4 | design loaded |
+| 5 | a high-speed packet was not passed on whole since power-up (dropped, or ended as an error). It stays on. Expected to stay off in normal use; unplugging a device in mid-packet can also set it |
 
 ## Building for another board
 

@@ -54,8 +54,9 @@ So:
 | low, full | ULPI 6-pin serial mode | the line state (D+, D-), like the repeater in a hub | `fsls_repeater.v` |
 | high | ULPI synchronous mode | bytes, cut-through | `hs_channel.v` |
 
-Both are plain logic. No processor, no UART, no packet buffering beyond a 32-byte
-elasticity FIFO at high speed.
+Both are plain logic. No processor, no UART, no packet buffering. At high speed a byte is
+passed on at the clock edge that samples it; it waits only while the transmitting PHY is
+busy sending SYNC (section 5).
 
 ## 3. Modules
 
@@ -65,10 +66,10 @@ elasticity FIFO at high speed.
 | `ulpi_port.v` | 60 MHz | one per PHY | register writes, serial-mode entry/exit, RXCMD decode, packet receive and transmit, chirp, pin multiplexing |
 | `relay_ctrl.v` | 60 MHz | one | port state machine (section 6) |
 | `fsls_repeater.v` | 240 MHz | one | line conditioners, burst trackers, direction control (section 4) |
-| `hs_channel.v` | 60 MHz | one per direction | PID check, cushion, FIFO, error forwarding (section 5) |
+| `hs_channel.v` | 60 MHz | one per direction | PID check, same-clock forwarding, queue for the transmitter's SYNC time, end-of-packet rule, error forwarding (section 5) |
 | `usb_relay_top.v` | - | ECP5 only | PLL, power-on reset, tri-state pins, clock forwarding, LEDs |
 
-Whole design: 1,863 LUTs and 626 flip-flops, under 8 % of the 25F.
+Whole design: 1,908 LUTs and 610 flip-flops, under 8 % of the 25F.
 
 ## 4. Full / low speed: `fsls_repeater.v`
 
@@ -112,38 +113,69 @@ figures are in section 9.
 ## 5. High speed: `hs_channel.v`
 
 ```
-receiving ulpi_port              transmitting ulpi_port
-PID byte      ------------------> TXCMD (0x40 | PID), 4 clocks later
-data bytes    --> 32-byte FIFO --> one byte whenever the PHY raises NXT
-FIFO empty    ------------------> STP (end of packet)
-receive error ------------------> STP with 0xFF (PHY corrupts the packet on purpose)
+receiving PHY                          transmitting PHY
+PID byte on the pins       ----------> TXCMD (0x40 | PID) loaded at that same clock edge
+data byte on the pins      ----------> on the bus at that same edge if the PHY is waiting
+                                       for it, otherwise queued
+two clocks without a byte  ----------> STP (end of packet)
+receive error              ----------> STP with 0xFF (PHY corrupts the packet on purpose)
 ```
 
+- **Nothing is held back.** `ulpi_port` decodes the receiving PHY's pins combinationally
+  (`rxn_*`), so a byte is acted on at the clock edge that samples it. The only register
+  between the two PHYs is the transmitting link's output register: one clock, the least a
+  clocked ULPI link can do. There is no wait before the transmit command and no pipeline
+  stage in between.
 - The PID's check nibble is verified; a packet without a valid PID is not forwarded (no
   receiver would have accepted it). Everything else, CRCs included, goes through as it
   came in. A packet with a bad CRC stays a packet with a bad CRC.
-- **Cushion.** The transmitting PHY cannot be paused, so two clocks pass between the PID and
-  the transmit request. Together with the PHY's own SYNC time this leaves several bytes
-  waiting, which covers clock tolerance (+/-500 ppm each side, one byte over 1024) and the
-  two PHYs inserting bit-stuffing pauses at different moments. The delay is the same for
-  every packet, so inter-packet gaps are preserved (a start-split followed 88 bit times
-  later by its token arrives the same way).
-- **End of packet** is "the FIFO is empty when the PHY asks for the next byte". It does not
-  depend on how quickly the receiving PHY reports the end.
+- **The queue.** A transmitting PHY takes the PID and one byte and then nothing for about
+  five clocks, while it sends the 32-bit SYNC and the PID. The receiving PHY keeps
+  delivering during that time, so those bytes have to wait somewhere: a 32-entry queue. A
+  byte that arrives while the queue is empty and the PHY is asking goes straight to the
+  output register and never enters it. This unavoidable SYNC time is also what absorbs
+  clock tolerance (the two ends of a link may differ by 1000 ppm, one byte over 1024) and
+  the two PHYs inserting bit-stuffing pauses at different moments: from the third byte on
+  the transmit side runs several bytes behind the receive side without any wait having
+  been added.
+- **End of packet.** The transmitting PHY cannot be paused: when it takes a byte, the next
+  byte or the end has to be decided at that clock edge, and the receiving PHY reports the
+  end of a packet several clocks late. But a high-speed byte takes 8 to 10 bit times on
+  the wire, so bytes arrive one per clock with at most one empty clock between them. Two
+  empty clocks in a row therefore mean the packet is over. The rule when the PHY asks:
+
+  | State | Action |
+  |---|---|
+  | a byte is queued, or on the pins now | send it |
+  | none; the source PHY has reported the end, or the last two clocks were empty | STP: end of packet |
+  | none, but a byte arrived one clock ago | ran dry in mid-packet: end the packet as a transmit error and count it |
+
+- **Never quietly short.** Running dry cannot happen while both PHYs keep to the wire's
+  rate. If a PHY does not, the packet is ended as an error, or, where a longer stall looked
+  like the end of the packet, counted as cut short when its remaining bytes turn up
+  (`st_drop_*`). Both are tested with a PHY model made to stall on purpose: two set cases,
+  then 60 random patterns of pauses, of which 29 were absorbed by the bytes already
+  waiting, 17 ended as errors and 14 were cut short, every damaged packet counted exactly
+  once and no intact one counted. On the board the counters light a fault LED that stays
+  on (`usb_relay_top.v`).
+- The delay is the same for every packet, so inter-packet gaps are preserved (a
+  start-split followed 88 bit times later by its token arrives the same way).
 - If the transmitting PHY is busy receiving when a packet should start, the packet is
   dropped after 32 clocks rather than sent late into another device's turn, and counted
   (`st_drop_*`). This did not happen in any test.
+- `HS_WAIT` (top-level parameter, 0 in every build) delays the transmit command by that
+  many clocks. It is there only for experiments with a PHY that turns out to need it.
 
 Measured one-way delay (start of packet to start of packet), in bit times:
 
 | PHY pipeline (ULPI 1.1 allows receive 3 to 8 clocks, transmit start 1 to 2) | Delay per direction |
 |---|---|
-| fastest (3, 1) | 127 |
-| middle (6, 2) | 159 |
-| slowest (8, 2) | 175 |
+| fastest (3, 1) | 103 |
+| middle (6, 2) | 135 |
+| slowest (8, 2) | 151 |
 
 Of this, 40 bit times are the SYNC and PID that must be received before anything can be
-sent, 32 are the relay's own four clocks, the rest is PHY pipeline and ULPI handshaking.
+sent, 8 are the relay's one clock, the rest is PHY pipeline and ULPI handshaking.
 
 ## 6. Port controller: `relay_ctrl.v`
 
@@ -237,6 +269,12 @@ Checks made by every relay test:
   Its packets, timing and split/PRE behaviour follow USB 2.0 chapter 11, but no real hub's
   quirks are in it.
 - Simulated metastability does not exist; the synchronisers are there by construction.
+- The high-speed path holds nothing back, so it relies on two things the PHY model does
+  the way the ULPI and UTMI specifications describe them, and a real PHY has yet to
+  confirm: received bytes come out at the wire's rate (never two empty clocks inside a
+  packet), and a transmitting PHY takes no more than the PID and one byte ahead of what it
+  is sending. A PHY that breaks either rule shows up in the drop counter; `HS_WAIT` is
+  the knob to try.
 
 Two assumptions that the RTL and the PHY model share (so no test could catch them being
 wrong) were checked against published data sheets on 2026-11-29:
@@ -260,23 +298,24 @@ mode is left by asserting STP.
 | 240 MHz logic too deep | 197 MHz at grade 6 | place-and-route |
 | a PHY command given while a packet was going out would have been lost, hanging the controller | none seen in simulation | reading the code |
 | "port empty" was judged from the first sample after a pin-mode change | would have undone the full-speed fallback of section 6 step 5 | reading the code; now covered by the stops-chirping test |
+| high-speed queue running empty in mid-packet was taken for the end of the packet | the packet would have gone out short with nothing flagged or counted | reading the code; now ended as a transmit error and counted, covered by the running-dry tests |
 
 All fixed; the tests that found them are part of the suite.
 
 ## 9. Results
 
-82 tests, all passing on the final RTL, about 52,000 packets compared between the two
-sides of the relay. Six of them are measurements (hub depth, and the 127-device tree at the
+85 tests, all passing on the final RTL, about 52,000 packets compared between the two
+sides of the relay. Five of them are measurements (hub depth, and the 127-device tree at the
 legal worst case) whose recorded answer is
 "does not fit" (below). See `RESULTS.md` for every test. Summary of the measurements:
 
 | Quantity | Low speed | Full speed | High speed |
 |---|---|---|---|
-| Relay delay, one direction | 50 to 54 ns = 0.08 bit | 50 to 54 ns = 0.64 bit | 127 / 159 / 175 bit times with the fastest / middle / slowest PHY (265 / 331 / 365 ns) |
-| Added to the turn-around (both directions) | 0.16 bit | 1.24 bit | 247 / 311 / 343 bit times |
-| Turn-around at host, device at its slowest | 7.66 bits (7.5 + 0.16) | 8.74 bits (7.5 + 1.24) | 439 / 503 / 535 bits (192 + relay) |
+| Relay delay, one direction | 50 to 54 ns = 0.08 bit | 50 to 54 ns = 0.64 bit | 103 / 135 / 151 bit times with the fastest / middle / slowest PHY (215 / 281 / 315 ns) |
+| Added to the turn-around (both directions) | 0.16 bit | 1.24 bit | 199 / 263 / 295 bit times |
+| Turn-around at host, device at its slowest | 7.66 bits (7.5 + 0.16) | 8.74 bits (7.5 + 1.24) | 391 / 455 / 487 bits (192 + relay) |
 | Host limit | 16 | 16 | 736 |
-| Margin left | 8.3 bits | 7.3 bits | 297 / 233 / 201 bits |
+| Margin left | 8.3 bits | 7.3 bits | 345 / 281 / 249 bits |
 | Sampling jitter added | 4.2 ns of a 667 ns bit | 4.2 ns of an 83 ns bit | none (re-timed by the PHY) |
 
 ### Hub depth
@@ -287,10 +326,11 @@ device answering as late as allowed, the host as impatient as allowed:
 | Root link | Hubs USB allows | Hubs that still fit behind the relay | Measured at that depth | First depth that fails |
 |---|---|---|---|---|
 | full speed | 5 | 4 | 14.46 of 16 bit times | 5: host times out; needs about 16.1 (1.68 more per hub) |
-| high speed | 5 | 2 | 704 of 736 bit times | 3: host times out; needs about 804 (100 more per hub) |
+| high speed | 5 | 2 | 656 of 736 bit times | 3: host times out; needs about 756 (100 more per hub) |
 
-This is arithmetic, not a defect that tuning removes: at high speed the relay costs about
-as much of the time-out as three worst-case hubs. With devices that answer faster than the
+This is arithmetic, not a defect that tuning removes: at high speed the relay, with
+middle-of-the-range PHYs, costs about as much of the time-out as two and a half
+worst-case hubs, nearly all of it in the PHYs. With devices that answer faster than the
 192-bit limit (most do, by a wide margin) deeper trees work; they are just not guaranteed.
 
 ### All 127 addresses at the legal worst case
@@ -303,27 +343,24 @@ device it cannot enumerate and carries on, as a real host does.
 | Case | Root link | PHY | Working | Worst turn-around of those |
 |---|---|---|---|---|
 | normal timing | full speed | middle | 127 of 127 | 6.1 of 16 |
-| normal timing | high speed | middle | 127 of 127 | 574 of 736 |
+| normal timing | high speed | middle | 127 of 127 | 526 of 736 |
 | worst case, 3 hub layers | full speed | middle | 127 of 127 | 12.8 of 16 |
-| worst case, 3 hub layers | high speed | middle | 113 of 127 | 705 of 736 |
-| worst case, 2 hub layers (seven 17-port hubs) | high speed | middle | 127 of 127 | 707 of 736 |
-| worst-case hubs, 3 layers, device answers in 100 bit times | high speed | middle | 127 of 127 | 718 of 736 |
-| worst case, 3 hub layers | high speed | fastest | 113 of 127 | 646 of 736 |
-| worst case, 3 hub layers, `HS_CUSHION = 1` | high speed | fastest | 127 of 127 | 728 of 736 |
+| worst case, 3 hub layers | high speed | middle | 113 of 127 | 660 of 736 |
+| worst case, 2 hub layers (seven 17-port hubs) | high speed | middle | 127 of 127 | 656 of 736 |
+| worst-case hubs, 3 layers, device answers in 100 bit times | high speed | middle | 127 of 127 | 670 of 736 |
+| worst case, 3 hub layers | high speed | fastest | 127 of 127 | 696 of 736 |
 
-The 14 lost devices are exactly the high-speed devices three hubs deep. (Full- and
+The 14 devices lost with middle-of-the-range PHYs are exactly the high-speed devices
+three hubs deep. (Full- and
 low-speed devices at that depth are served by the transaction translator of the hub above
 them, which is only two hubs deep, so they are not affected.)
 
 The budget for that position is 736 - 192 (device) - 300 (three hubs, both ways) = 244 bit
-times for the relay, both directions together. Measured relay share: 247 / 311 / 343 with
-the fastest / middle / slowest PHY, of which the FPGA's own four clocks per direction are
-64. With middle-of-the-range PHYs the PHYs and the unavoidable wait for SYNC and PID
-already take 247, so no FPGA change can make this case fit. With the fastest PHYs it is 3
-bit times over, and `HS_CUSHION = 1` (one clock less wait per direction, 16 bit times per
-round trip) brings it inside. `HS_CUSHION` is a parameter of the top level; the default
-stays 2 because the extra clock is margin against a receive hiccup in the first two bytes
-of a packet, and it only decides a pass or fail in this one corner.
+times for the relay, both directions together. Measured relay share: 199 / 263 / 295 with
+the fastest / middle / slowest PHY, of which the FPGA's own one clock per direction is
+16. With middle-of-the-range PHYs the PHYs and the unavoidable wait for SYNC and PID
+already take 247, so no FPGA change can make this case fit. With the fastest PHYs the
+relay's share is inside the budget and all 127 work.
 
 ### Place-and-route
 
@@ -332,8 +369,8 @@ Open-source flow (yosys 0.71, nextpnr-ecp5 0.11), LFE5U-25F, CABGA256, stand-in 
 
 | Speed grade | Runs | 60 MHz ULPI clock | 240 MHz sampling clock |
 |---|---|---|---|
-| 6 | 4 seeds | 96.5 to 103.9 MHz (+61 % to +73 %) | 280.6 to 317.1 MHz (+17 % to +32 %) |
-| 8 | 1 seed | 128.1 MHz | 415.5 MHz |
+| 6 | 4 seeds | 96.2 to 100.0 MHz (+60 % to +67 %) | 265.1 to 300.8 MHz (+10 % to +25 %) |
+| 8 | 1 seed | 135.4 MHz | 423.2 MHz |
 
 Every run meets timing. A bit-stream is produced by `syn/build.py` (`ecppack`).
 
@@ -344,27 +381,31 @@ delays of the trial fit but cannot constrain them:
 
 | Path in the FPGA (trial pin-out, grade 6) | Delay |
 |---|---|
-| ULPI input pin to a 60 MHz register (DIR, NXT, DATA) | 8.5 to 9.2 ns |
-| 60 MHz register to a ULPI output pin (DATA, STP) | 6.5 to 7.0 ns |
-| DIR pin to DATA output enable (combinational) | 8.9 to 9.5 ns |
-| serial-mode receive pin to the first 240 MHz register | 5.0 ns |
+| ULPI input pin to a 60 MHz register (DIR, NXT, DATA) | 10.4 to 12.1 ns |
+| 60 MHz register to a ULPI output pin (DATA, STP) | 6.2 to 6.7 ns |
+| DIR pin to DATA output enable (combinational) | 7.0 to 8.8 ns |
+| serial-mode receive pin to the first 240 MHz register | 4.5 to 5.0 ns |
 | 240 MHz register to a serial-mode transmit pin | 5.8 to 6.4 ns |
 
 ULPI needs NXT and DIR to act on the link within the same 16.7 ns cycle, so they cannot
-simply be registered at the pin. With the PHY clock leaving the FPGA in phase with the
-internal clock the input side does not close on paper:
+simply be registered at the pin. The longest input path is the one that makes the
+high-speed relay act in the same clock: from one PHY's pins to the other PHY's output
+register. With this stand-in pin-out the two PHYs sit on opposite edges of the die, so
+that path crosses it; it is 2 to 3 ns longer than the longest input path was while the
+relay still had a register in between. With the PHY clock leaving the FPGA in phase with
+the internal clock the input side does not close on paper:
 
 ```
-clock out of FPGA 3.5 + PHY output delay 6 (assumed) + board 0.5 + input path 9.2 = 19.2 ns  > 16.7
+clock out of FPGA 3.5 + PHY output delay 6 (assumed) + board 0.5 + input path 12.1 = 22.1 ns  > 16.7
 ```
 
 So the PHY clock comes from its own PLL output (`ULPI_CLK_PHASE` in `usb_relay_top.v`,
-45 degree steps). The default makes the PHY clock a quarter period (4.17 ns) early:
+45 degree steps), which makes the PHY clock early by a chosen part of the period:
 
-| | In phase | Quarter period early (default) |
-|---|---|---|
-| PHY output reaches FPGA register, slack | -2.5 ns | +1.6 ns |
-| FPGA output reaches PHY, slack (PHY set-up 5 ns assumed) | +7.7 ns | +3.5 ns |
+| | In phase | Quarter period early (default) | 3/8 period early |
+|---|---|---|---|
+| PHY output reaches FPGA register, slack | -5.4 ns | -1.3 ns | +0.8 ns |
+| FPGA output reaches PHY, slack (PHY set-up 5 ns assumed) | +8.0 ns | +3.8 ns | +1.7 ns |
 
 The PHY figures in this sum (6 ns output delay, 5 ns set-up) are assumptions, the FPGA
 figures come from a stand-in pin-out, and the paths were not optimised by the placer
@@ -382,16 +423,18 @@ FPGA drives one 60 MHz clock to both PHYs from the board's 60 MHz oscillator; al
 controller hands over only while the FPGA toggles FPGA_ADV (T6) with a 20 ms period, as
 GSG's ApolloAdvertiser does, and takes back on PROGRAM; the AUX PHY is held in reset;
 VBUS for TARGET-A is the CONTROL port's VBUS through a board switch; the FPGA is an LFE5U-12F (25F is a listed substitute). Built for both parts at
-speed grade 6: ULPI clock 97 MHz (needs 60), sampler 291 MHz (needs 240), 1,831 LUTs.
+speed grade 6: ULPI clock 99 MHz (needs 60), sampler 320 MHz (needs 240), 1,957 LUTs.
 USB3343 timing in ULPI clock-input mode (data sheet table 4.4): set-up 3 ns, hold 0 ns,
-output delay 0.5 to 6.0 ns. With the real pins nextpnr reports at most 11.4 ns from a ULPI
-input pin to a 60 MHz register and 9.8 ns from a register to an output pin. Repeating the
-section 9 sum with these figures (clock out of the FPGA still taken as 3.5 ns, board 0.5 ns):
+output delay 0.5 to 6.0 ns. With the real pins nextpnr reports 10.6 ns from a ULPI input
+pin to a 60 MHz register (the same-clock path from one PHY to the other; 9.1 ns before
+the relay forwarded in the same clock) and 6.3 ns from a register to an output pin.
+Repeating the section 9 sum with these figures (clock out of the FPGA still taken as
+3.5 ns, board 0.5 ns):
 
 | PHY clock | Input side slack | Output side slack |
 |---|---|---|
-| quarter period early (`ULPI_CLK_PHASE` 6, default) | about -0.6 ns | about +2.7 ns |
-| 3/8 period early (`ULPI_CLK_PHASE` 5) | about +1.5 ns | about +0.6 ns |
+| quarter period early (`ULPI_CLK_PHASE` 6, default) | about +0.2 ns | about +6.2 ns |
+| 3/8 period early (`ULPI_CLK_PHASE` 5) | about +2.3 ns | about +4.1 ns |
 
 These are estimates (the clock-out delay is not measured and the worst pin path is used for
 every pin), so both are built: `python syn/build.py --cynthion --device 25k --phase 5`. Try
@@ -425,6 +468,8 @@ For any other board:
   every reset (1 ms K that the host ignores) before carrying on at full speed.
 - High-speed packets without a valid PID are not forwarded. Packets with errors detected by
   the PHY are forwarded as errors.
+- A high-speed packet is passed on from its first byte, before its length is known. A
+  byte stream that stops for two clocks is taken as ended (section 5).
 - Hub depth behind the relay: see section 9.
 - Low-power PHY modes are not used; both PHYs stay awake during suspend.
 - Test modes (Test_J, Test_K, Test_Packet) are not handled specially.

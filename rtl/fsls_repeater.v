@@ -208,7 +208,16 @@ module fsls_repeater #(
     output reg  d_tx_dat,
     output reg  d_tx_se0,
 
-    output wire [1:0] state             // 00 idle, 01 host->device, 10 device->host
+    output wire [1:0] state,            // 00 idle, 01 host->device, 10 device->host
+
+    // adding input (fsls_add.v, clk60).  While add_use is high the host gets add_dat /
+    // add_se0 instead of the device's line.  Tie add_use to 0 to change nothing.
+    input  wire         add_use,
+    input  wire         add_dat,
+    input  wire         add_se0,
+    // the device -> host stream as the device sent it, for the report parser
+    output reg          tap_dat,
+    output reg          tap_se0
 );
     // 14 ns expressed in fast-clock samples, plus margin.
     localparam integer SE0_N = (FAST_MULT * 60 * 14) / 1000 + 2;
@@ -253,9 +262,19 @@ module fsls_repeater #(
         .done(h_done), .wake_end(h_wake_end), .se0_long(h_se0_long)
     );
 
+    // what goes to the host: the device's line, or its report sent again with input added
+    reg a_use, a_dat, a_se0;
+    always @(posedge clk) begin
+        a_use <= add_use;
+        a_dat <= add_dat;
+        a_se0 <= add_se0;
+    end
+    wire up_dat = a_use ? a_dat : d_f_dat;
+    wire up_se0 = a_use ? a_se0 : d_f_se0;
+
     fsls_tracker #(.BIT_FS(BIT_FS), .QT_LS(QT_LS)) u_trk_d (
         .clk(clk), .clr(~st_up), .ls(ls),
-        .f_se0(d_f_se0), .f_dat(d_f_dat),
+        .f_se0(up_se0), .f_dat(up_dat),
         .done(d_done), .wake_end(d_wake_end), .se0_long(d_se0_long)
     );
 
@@ -301,8 +320,10 @@ module fsls_repeater #(
     always @(posedge clk) begin
         d_tx_dat <= h_f_dat;
         d_tx_se0 <= h_f_se0;
-        h_tx_dat <= d_f_dat;
-        h_tx_se0 <= d_f_se0;
+        h_tx_dat <= up_dat;
+        h_tx_se0 <= up_se0;
+        tap_dat  <= d_f_dat;
+        tap_se0  <= d_f_se0;
     end
 endmodule
 

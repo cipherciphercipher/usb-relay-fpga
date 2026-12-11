@@ -9,11 +9,16 @@
 //   OP_EXIT    leave serial mode (assert STP, wait for the PHY to give the bus back)
 //
 // Synchronous-mode data (used for high speed):
-//   receive    every packet the PHY delivers comes out as rx_sop (PID byte), rx_valid
-//              (one strobe per further byte) and rx_eop
-//   transmit   tx_start with a PID sends a packet; the bytes after the PID are pulled
-//              from a first-word-fall-through source (tx_data / tx_avail / tx_pop) and
-//              the packet ends when that source runs dry
+//   receive    every packet the PHY delivers is decoded straight from the pins as
+//              rxn_sop (PID byte), rxn_valid (each further byte), rxn_eop and rxn_err.
+//              These are valid in the cycle the pins carry the byte, so whatever uses
+//              them acts on the same clock edge that samples it.  rx_sop is rxn_sop one
+//              clock later, for logic that is in no hurry.
+//   transmit   tx_start with a PID puts the transmit command on the bus at that clock
+//              edge if the bus is free; the bytes after the PID are pulled from a
+//              first-word-fall-through source (tx_data / tx_avail / tx_pop).  When the
+//              PHY takes a byte (tx_req) and the source has none, the packet ends;
+//              with tx_abort it ends as a transmit error.
 //   chirp      chirp_en sends an unbroken K or J (PHY in chirp mode) until released
 //   RXCMD      line state and host-disconnect are decoded and exported
 //
@@ -70,12 +75,13 @@ module ulpi_port #(
     output reg  [1:0] linestate,
     output reg        host_disc,        // strobe: PHY reported a high-speed disconnect
 
-    // receive stream (synchronous mode)
-    output reg        rx_sop,           // strobe: rx_data is the PID byte of a new packet
-    output reg        rx_valid,         // strobe: rx_data is the next byte
-    output reg  [7:0] rx_data,
-    output reg        rx_eop,           // strobe: packet over
-    output reg        rx_err,           // set as soon as the PHY flags a receive error in this packet
+    // receive stream (synchronous mode), straight from the pins of the current cycle
+    output wire       rxn_sop,          // rxn_data is the PID byte of a new packet
+    output wire       rxn_valid,        // rxn_data is the next byte
+    output wire [7:0] rxn_data,
+    output wire       rxn_eop,          // packet over
+    output wire       rxn_err,          // the PHY flags a receive error in this packet
+    output reg        rx_sop,           // strobe: rxn_sop, one clock later
 
     // transmit stream (synchronous mode)
     input  wire       tx_start,         // strobe
@@ -83,6 +89,7 @@ module ulpi_port #(
     input  wire [7:0] tx_data,          // next byte to send, valid when tx_avail
     input  wire       tx_avail,
     input  wire       tx_abort,         // end the packet with a transmit error
+    output wire       tx_req,           // the PHY takes the byte on the bus this cycle
     output wire       tx_pop,           // tx_data taken this cycle
     output reg        tx_done,          // strobe: packet finished
     output reg        tx_fail,          // valid with tx_done: it could not be sent
@@ -132,7 +139,8 @@ module ulpi_port #(
     wire bus_free = !dir && !dir_q; // ours for two samples: covers the turnaround cycle
     wire [7:0] chirp_byte = chirp_k ? 8'h00 : 8'hFF;
 
-    assign tx_pop = (st == S_TX_CMD || st == S_TX_DATA) && nxt && !dir && tx_avail && !tx_abort;
+    assign tx_req = (st == S_TX_CMD || st == S_TX_DATA) && nxt && !dir;
+    assign tx_pop = tx_req && tx_avail && !tx_abort;
 
     always @(posedge clk) begin
         dir_q    <= dir;
@@ -381,43 +389,32 @@ module ulpi_port #(
     // ---------------- receive decode ----------------
     // While DIR is high: NXT high = data byte, NXT low = RXCMD.  The first cycle of DIR
     // is the turnaround and carries nothing.
+    //
+    // RXCMD bits [5:4]: 00 idle, 01 RxActive, 11 RxActive + RxError, 10 HostDisconnect.
+    // A packet ends when RxActive goes away or when the PHY gives the bus back.
     reg in_pkt;
 
-    always @(posedge clk) begin
-        rx_sop    <= 1'b0;
-        rx_valid  <= 1'b0;
-        rx_eop    <= 1'b0;
-        host_disc <= 1'b0;
+    wire rx_live = !(rst || serial || arm);
+    wire rx_byte = rx_live && dir && dir_q && nxt;
+    wire rx_cmd  = rx_live && dir && dir_q && !nxt;
 
-        if (rst || serial || arm) begin
+    assign rxn_sop   = rx_byte && !in_pkt;
+    assign rxn_valid = rx_byte && in_pkt;
+    assign rxn_data  = data_i;
+    assign rxn_err   = rx_cmd && in_pkt && (data_i[5:4] == 2'b11);
+    assign rxn_eop   = rx_live && in_pkt && ((rx_cmd && !data_i[4]) || (!dir && dir_q));
+
+    always @(posedge clk) begin
+        rx_sop    <= rxn_sop;
+        host_disc <= rx_cmd && (data_i[5:4] == 2'b10);
+
+        if (!rx_live) begin
             in_pkt    <= 1'b0;
-            rx_err    <= 1'b0;
             linestate <= 2'b00;
-        end else if (dir && dir_q) begin
-            if (nxt) begin
-                rx_data <= data_i;
-                if (!in_pkt) begin
-                    in_pkt <= 1'b1;
-                    rx_sop <= 1'b1;
-                    rx_err <= 1'b0;
-                end else begin
-                    rx_valid <= 1'b1;
-                end
-            end else begin
-                linestate <= data_i[1:0];
-                case (data_i[5:4])
-                    2'b00: if (in_pkt) begin in_pkt <= 1'b0; rx_eop <= 1'b1; end
-                    2'b01: ;                                    // RxActive
-                    2'b11: if (in_pkt) rx_err <= 1'b1;          // RxActive + RxError
-                    2'b10: begin                                // HostDisconnect
-                        host_disc <= 1'b1;
-                        if (in_pkt) begin in_pkt <= 1'b0; rx_eop <= 1'b1; end
-                    end
-                endcase
-            end
-        end else if (!dir && dir_q && in_pkt) begin
-            in_pkt <= 1'b0;
-            rx_eop <= 1'b1;
+        end else begin
+            if (rx_cmd)  linestate <= data_i[1:0];
+            if (rxn_sop) in_pkt <= 1'b1;
+            if (rxn_eop) in_pkt <= 1'b0;
         end
     end
 
