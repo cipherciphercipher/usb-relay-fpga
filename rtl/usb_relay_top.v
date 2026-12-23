@@ -13,10 +13,10 @@
 // Both PHYs must share this one 60 MHz clock.
 //
 // ULPI_CLK_PHASE moves the clock the PHYs see against the FPGA's own clk60, in steps of
-// 45 degrees (2.08 ns); the value is how far the PHY clock LAGS.  6 (270 degrees) makes the
-// PHY clock a quarter period EARLY, which gives the PHY's outputs more time to get through
-// the FPGA's input logic.  The right value depends on the pins, the board and the PHY data
-// sheet; docs/TECHNICAL.md section 9 shows the sum.
+// 45 degrees (2.08 ns); the value is how far the PHY clock LAGS.  The right value depends on
+// the pins, the board, the PHY and how the design was placed, and has to be found on the
+// board: docs/TECHNICAL.md section 10 has the measurement for the Cynthion r1.4 (0 there;
+// the estimate this default of 6 came from turned out wrong, see that section).
 
 `default_nettype none
 
@@ -29,7 +29,9 @@ module usb_relay_top #(
     parameter integer ULPI_CLK_PHASE = 6,       // 0..7, x 45 degrees of lag
     parameter PHY_RESET_ACTIVE_LOW = 1,
     parameter CTRL_FLOW            = 0,         // control link: 1 = use RTS/CTS
-    parameter [7:0] D_OTG_CTRL     = 8'h66      // device-side PHY: DrvVbus | DrvVbusExternal | pull-downs
+    parameter [7:0] D_OTG_CTRL     = 8'h66,     // device-side PHY: DrvVbus | DrvVbusExternal | pull-downs
+    parameter SWAP_DPDM            = 0          // 1: the board crosses D+ and D- between the PHYs
+                                                // and the connectors (USB3343 register 0x39)
 ) (
     input  wire       clk_in,
 
@@ -50,18 +52,35 @@ module usb_relay_top #(
     output wire       d_ulpi_rst,
 
 `ifdef CTRL_UART
-    // control link to the second PC: a CH343 serial module (rtl/ctrl_link.v).  Only in
-    // builds made with CTRL_UART defined (syn/build.py --ctrl); without it the relay
-    // has no command source and changes nothing.
+    // control link to the second PC (rtl/ctrl_link.v).  Only in builds made with
+    // CTRL_UART defined (syn/build.py --ctrl); without it the relay has no command
+    // source and changes nothing.
+`ifdef CTRL_USB
+    // ... as a USB serial port on a third PHY (rtl/usbdev/, syn/build.py --usb-port):
+    // a plain USB cable to the second PC, no serial module
+    inout  wire [7:0] c_ulpi_data,
+    input  wire       c_ulpi_dir,
+    input  wire       c_ulpi_nxt,
+    output wire       c_ulpi_stp,
+    output wire       c_ulpi_clk,
+    output wire       c_ulpi_rst,
+`else
+    // ... as a CH343 serial module
     input  wire       uart_rx,
     output wire       uart_tx,
     input  wire       uart_cts_n,
     output wire       uart_rts_n,
 `endif
+`endif
 
     // status: {fault, activity, high speed, relay running, device attached}
     // fault: a high-speed packet was not passed on whole (dropped, or ended as an error
     // because the relay ran dry) at some point since reset.  It stays on.
+`ifdef DEBUG_LEDS
+    output wire [9:0] dbg,              // {device D+, D-, host D+, D-, port controller state}
+    output wire [5:0] dbg_health,       // since reset: {packet lost host->device, device->host,
+                                        // bad packets >= 1, >= 16, repeated data >= 1, >= 16}
+`endif
     output wire [4:0] led
 );
     // ---- clocks -----------------------------------------------------------------
@@ -160,7 +179,8 @@ module usb_relay_top #(
         .FAST_MULT(4),
         .HS_ENABLE(HS_ENABLE),
         .HS_WAIT(HS_WAIT),
-        .D_OTG_CTRL(D_OTG_CTRL)
+        .D_OTG_CTRL(D_OTG_CTRL),
+        .SWAP_DPDM(SWAP_DPDM)
     ) u_core (
         .clk60(clk60), .rst60(rst60), .clk_fast(clk_fast), .rst_fast(rst_fast),
         .h_data_i(h_ulpi_data), .h_data_o(h_o), .h_data_oe(h_oe),
@@ -170,7 +190,12 @@ module usb_relay_top #(
         .phy_rst(phy_rst),
         .st_attached(st_attached), .st_running(st_running), .st_low_speed(st_low_speed),
         .st_high_speed(st_high_speed), .st_dev_hs(),
-        .st_dir(st_dir), .st_ctrl(), .st_drop_down(st_drop_down), .st_drop_up(st_drop_up),
+`ifdef DEBUG_LEDS
+        .st_ctrl(dbg[5:0]), .st_lines(dbg[9:6]),
+`else
+        .st_ctrl(),
+`endif
+        .st_dir(st_dir), .st_drop_down(st_drop_down), .st_drop_up(st_drop_up),
         .p_ep_table(p_ep_table),
         .p_rpt_byte(p_rpt_byte), .p_rpt_data(p_rpt_data), .p_rpt_idx(p_rpt_idx),
         .p_rpt_kind(p_rpt_kind), .p_rpt_slot(p_rpt_slot), .p_rpt_end(p_rpt_end), .p_rpt_ok(p_rpt_ok),
@@ -190,10 +215,35 @@ module usb_relay_top #(
 `else
     localparam CTRL_MEDIUS = 1;
 `endif
+`ifdef CTRL_USB
+    // The command port: a full-speed USB serial device (CDC-ACM) on its own PHY.  It
+    // runs on clk60 like the control link, so the byte streams join directly.
+    wire [7:0] c_o, c_oe, cu_rx_data, cu_tx_data;
+    wire       cu_rx_valid, cu_rx_ready, cu_tx_valid, cu_tx_ready, c_rst_n;
+    usb_debug_device #(.SWAP_DPDM(SWAP_DPDM), .VENDOR_IF(0)) u_cmdport (
+        .clk(clk60), .reset_n(~rst60),
+        .ulpi_data_i(c_ulpi_data), .ulpi_data_o(c_o), .ulpi_data_oe(c_oe),
+        .ulpi_dir(c_ulpi_dir), .ulpi_nxt(c_ulpi_nxt), .ulpi_stp(c_ulpi_stp),
+        .phy_reset_n(c_rst_n), .ready(), .serial_active(),
+        .debug_in0(32'd0), .debug_in1(32'd0), .debug_in2(32'd0), .debug_in3(32'd0),
+        .debug_in4(32'd0), .debug_in5(32'd0), .debug_in6(32'd0), .debug_in7(32'd0),
+        .debug_scratch(),
+        .line_state(), .ep0_state(), .configured(), .dev_addr(),
+        .rx_packets(), .tx_packets(), .error_count(),
+        .cdc_rx_valid(cu_rx_valid), .cdc_rx_data(cu_rx_data), .cdc_rx_ready(cu_rx_ready),
+        .cdc_tx_valid(cu_tx_valid), .cdc_tx_data(cu_tx_data), .cdc_tx_ready(cu_tx_ready)
+    );
+    assign c_ulpi_rst = PHY_RESET_ACTIVE_LOW ? c_rst_n : ~c_rst_n;
+`endif
     ctrl_link #(.CLK_HZ(60000000), .FLOW(CTRL_FLOW), .STREAM(CTRL_STREAM),
                 .MEDIUS(CTRL_MEDIUS)) u_ctrl (
         .clk(clk60), .rst(rst60),
+`ifdef CTRL_USB
+        .usb_rx_data(cu_rx_data), .usb_rx_valid(cu_rx_valid), .usb_rx_ready(cu_rx_ready),
+        .usb_tx_data(cu_tx_data), .usb_tx_valid(cu_tx_valid), .usb_tx_ready(cu_tx_ready),
+`else
         .uart_rx(uart_rx), .uart_tx(uart_tx), .uart_cts_n(uart_cts_n), .uart_rts_n(uart_rts_n),
+`endif
         .dev_attached(st_attached), .ep_table(p_ep_table), .a_cmd(a_cmd), .a_stat(a_stat),
         .hs(st_high_speed), .x_ev(x_ev), .x_data(x_data),
         .r_byte(p_rpt_byte), .r_data(p_rpt_data), .r_idx(p_rpt_idx), .r_kind(p_rpt_kind),
@@ -210,6 +260,9 @@ module usb_relay_top #(
         for (i = 0; i < 8; i = i + 1) begin : g_data
             assign h_ulpi_data[i] = h_oe[i] ? h_o[i] : 1'bz;
             assign d_ulpi_data[i] = d_oe[i] ? d_o[i] : 1'bz;
+`ifdef CTRL_USB
+            assign c_ulpi_data[i] = c_oe[i] ? c_o[i] : 1'bz;
+`endif
         end
     endgenerate
 
@@ -222,9 +275,15 @@ module usb_relay_top #(
             // known delay, from the phase-adjustable PLL output.
             ODDRX1F u_hclk (.SCLK(clk60_phy), .RST(1'b0), .D0(1'b1), .D1(1'b0), .Q(h_ulpi_clk));
             ODDRX1F u_dclk (.SCLK(clk60_phy), .RST(1'b0), .D0(1'b1), .D1(1'b0), .Q(d_ulpi_clk));
+`ifdef CTRL_USB
+            ODDRX1F u_cclk (.SCLK(clk60_phy), .RST(1'b0), .D0(1'b1), .D1(1'b0), .Q(c_ulpi_clk));
+`endif
         end else begin : g_clk_ext
             assign h_ulpi_clk = 1'bz;
             assign d_ulpi_clk = 1'bz;
+`ifdef CTRL_USB
+            assign c_ulpi_clk = 1'bz;
+`endif
         end
     endgenerate
 
@@ -241,6 +300,10 @@ module usb_relay_top #(
     reg fault = 1'b0;
     always @(posedge clk60)
         fault <= !rst60 && (|st_drop_down || |st_drop_up);
+`ifdef DEBUG_LEDS
+    assign dbg_health = {|st_drop_down, |st_drop_up, |p_stats[23:16], |p_stats[23:20],
+                         |p_stats[31:24], |p_stats[31:28]};
+`endif
 
     assign led = {fault, |blink, st_high_speed, st_running, st_attached};
 endmodule

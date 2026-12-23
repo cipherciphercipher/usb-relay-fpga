@@ -79,6 +79,9 @@ module km_cmd #(
     // curve renderer (curve_render.v)
     output reg  [15:0] mv_spread,      // with an x/y mv event: spread it over this many
                                        // milliseconds along a straight line; 0 = at once
+    output reg         mv_us,          // mv_spread is in microseconds (km.step)
+    output reg         mv_empty,       // with a spread move of (0, 0): a report with no
+                                       // movement at its end (km.step(dt_us, 0, 0))
     output reg         cv_we,          // km.curve(index, dt_us, dx, dy): write one step
     output reg  [10:0] cv_addr,
     output reg  [35:0] cv_data,        // {dt[11:0], dx[11:0], dy[11:0]}
@@ -137,6 +140,7 @@ localparam [6:0] C_PLAY = 7'd35;
 localparam [6:0] C_STOP = 7'd36;
 localparam [6:0] C_EP = 7'd37;
 localparam [6:0] C_USE = 7'd38;
+localparam [6:0] C_STEP = 7'd39;
 function [11:0] km_lookup;   // {cmd[6:0], sub[4:0]} from a name hash
     input [31:0] h;
     begin
@@ -228,6 +232,7 @@ function [11:0] km_lookup;   // {cmd[6:0], sub[4:0]} from a name hash
         32'h0baeb80c: km_lookup = {C_BUTTON, 5'd4};   // side2
         32'hdebd95c7: km_lookup = {C_LOCK, 5'd4};   // side2_mask
         32'h8181612c: km_lookup = {C_SILENT, 5'd0};   // silent
+        32'h7c793657: km_lookup = {C_STEP, 5'd0};   // step
         32'h7c79369d: km_lookup = {C_STOP, 5'd0};   // stop
         32'h7fa3d459: km_lookup = {C_NOTYET, 5'd0};   // stream
         32'h7fa3e570: km_lookup = {C_STRING, 5'd0};   // string
@@ -911,6 +916,8 @@ endfunction
         begin
             mv_kind <= kind; mv_x <= x; mv_y <= y; mv_now <= now; mv_valid <= 1'b1;
             mv_spread <= 16'd0;
+            mv_us <= 1'b0;
+            mv_empty <= 1'b0;
             xs <= X_MV;
         end
     endtask
@@ -983,6 +990,7 @@ endfunction
             xs <= X_IDLE; st <= 0; xi <= 0; internal <= 0;
             mv_valid <= 0; key_valid <= 0; mv_kind <= 0; mv_now <= 0; mv_x <= 0; mv_y <= 0;
             mv_spread <= 0; sel_m <= 0; sel_k <= 0;
+            mv_us <= 1'b0; mv_empty <= 1'b0;
             key_class <= 0; key_usage <= 0; key_action <= 0;
             btn_force_on <= 0; btn_force_off <= 0; btn_lock <= 0; axis_lock <= 0;
             echo_en <= 1'b1; stream_mode <= 0; baud <= BAUD_RESET; autorel_ms <= 0; ar_cnt <= 0;
@@ -1207,6 +1215,23 @@ endfunction
                     reply_text(0, 0, 0, 0);
                 end
             end
+            C_STEP: begin              // km.step(dt_us [, dx, dy]): a timed step
+                // Steps run one after another in the renderer, so their timing comes from
+                // dt and not from when the commands arrive.  (0, 0) ends in a report with
+                // no movement; one argument only waits.
+                if ((nargs != 4'd1 && nargs != 4'd3) || a0 == 32'd0 || a0 > 32'd65535) reply_err;
+                else if (st == 0) begin
+                    emit_mv(2'd0, (nargs == 4'd3) ? sat16(a1) : 16'd0,
+                            (nargs == 4'd3) ? sat16(a2) : 16'd0, 1'b0);
+                    mv_spread <= a0[15:0];
+                    mv_us     <= 1'b1;
+                    mv_empty  <= nargs == 4'd3 && a1 == 32'd0 && a2 == 32'd0;
+                end
+                else begin
+                    pos_x <= cpx; pos_y <= cpy;
+                    reply_text(0, 0, 0, 0);
+                end
+            end
             C_WHEEL, C_PAN: begin
                 if (getter) reply_err;
                 else if (st == 0) emit_mv((cmd == C_WHEEL) ? 2'd1 : 2'd2, sat16(a0), 16'd0, 1'b0);
@@ -1384,14 +1409,18 @@ endfunction
                 else if (st == 0) emit_key(2'd1, {8'd0, key0[7:0]}, (a1 != 0) ? 3'd3 : 3'd4);
                 else reply_text(0, 0, 0, 0);
             end
-            C_CURVE: begin             // km.curve(index, dt_us, dx, dy)
-                if (nargs != 4'd4 || a0 > 32'd2047 || a1 == 32'd0 || a1 > 32'd4095 ||
-                    $signed(a2) < -32'sd2048 || $signed(a2) > 32'sd2047 ||
-                    $signed(a3) < -32'sd2048 || $signed(a3) > 32'sd2047)
+            C_CURVE: begin             // km.curve(index, dt_us, dx, dy [, 1])
+                // a fifth argument of 1, with dx = dy = 0: the step ends in a report with
+                // no movement.  It is stored as dx = -2048, which a move may not use.
+                if ((nargs != 4'd4 && nargs != 4'd5) || a0 > 32'd2047 || a1 == 32'd0 || a1 > 32'd4095 ||
+                    $signed(a2) < -32'sd2047 || $signed(a2) > 32'sd2047 ||
+                    $signed(a3) < -32'sd2048 || $signed(a3) > 32'sd2047 ||
+                    (nargs == 4'd5 && (a4 != 32'd1 || a2 != 32'd0 || a3 != 32'd0)))
                     reply_err;
                 else begin
                     cv_we <= 1'b1; cv_addr <= a0[10:0];
-                    cv_data <= {a1[11:0], a2[11:0], a3[11:0]};
+                    cv_data <= (nargs == 4'd5) ? {a1[11:0], 12'h800, 12'h000}
+                                               : {a1[11:0], a2[11:0], a3[11:0]};
                     reply_text(0, 0, 0, 0);
                 end
             end

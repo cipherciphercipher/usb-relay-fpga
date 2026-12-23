@@ -436,9 +436,33 @@ Repeating the section 9 sum with these figures (clock out of the FPGA still take
 | quarter period early (`ULPI_CLK_PHASE` 6, default) | about +0.2 ns | about +6.2 ns |
 | 3/8 period early (`ULPI_CLK_PHASE` 5) | about +2.3 ns | about +4.1 ns |
 
-These are estimates (the clock-out delay is not measured and the worst pin path is used for
-every pin), so both are built: `python syn/build.py --cynthion --device 25k --phase 5`. Try
-phase 5 first on the board, then 6. Still open: a first run on hardware.
+These were estimates (the clock-out delay is not measured and the worst pin path is used for
+every pin), and the board showed them to be wrong in direction as well as size.
+
+**Measured on a Cynthion r1.4 (LFE5U-25F), December 2026.** Each phase was built, loaded
+and run with a high-speed mouse on TARGET-A and a PC on CONTROL:
+
+| `ULPI_CLK_PHASE` | 5 | 6 | 7 | 0 | 1 | 2 | 3 |
+|---|---|---|---|---|---|---|---|
+| relay only (8,600 LUTs) | fails | fails | works | works | works | works | fails |
+| with control link and report stream (21,900 LUTs) | - | fails | works | works | works | fails | - |
+
+"Works" is: the device enumerates on the PC through the relay, the relay runs at high
+speed, and (where the build could show it) no bad, repeated or lost packet was counted
+while the mouse was moved. "Fails" is always the same thing: `relay_ctrl` waits for ever
+for a PHY register write to finish (states 2, 7, 13 and 22 were seen), on the write that
+follows a Function Control or swap write to the same PHY. That fits a write whose
+handshake was sampled one clock out, so the PHY stored the wrong byte and stopped
+answering; it was not examined further. Phase 6, the earlier default, sits just outside
+the window, and the window of the larger build is narrower than that of the small one.
+`cynthion_top` now uses 0, the middle of the larger build's window.
+
+What this does not settle: the window was found with one board, one seed per build and at
+room temperature, and it moves with placement. The paths from the ULPI pins are still
+unconstrained, so a build that changes the placement much should be checked again on the
+board (`python syn/build.py --cynthion --debug-leds --phase N` shows the port controller
+state on the LEDs; docs/HARDWARE-BRINGUP.md). Constraining or registering those paths is
+the proper fix and is not done.
 
 For any other board:
 

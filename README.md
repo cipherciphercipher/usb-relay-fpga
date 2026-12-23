@@ -16,15 +16,19 @@ device behind a high-speed hub, and a full- or low-speed mouse plugged straight 
 covered). With nothing to add, every packet is still passed through unchanged. See
 docs/ADDING-INPUT-DESIGN.md for what is and is not built.
 
-Status: proven in simulation and in place-and-route. **Not yet run on hardware** (no board,
-no pin-out yet).
+Status: proven in simulation and in place-and-route. On a Cynthion r1.4 the relay has
+run with high-speed mice from 500 to 8000 Hz, and movement has been added to 8000 Hz and
+1000 Hz mice from a second PC over a USB command port, which can also carry a MAKCU's
+USB ID for software written for one. Most of the rest has **not** run on
+hardware: keyboards, buttons, hubs, full- and low-speed devices. The list is in
+[docs/HARDWARE-BRINGUP.md](docs/HARDWARE-BRINGUP.md).
 
 | Read | For |
 |---|---|
 | [docs/REPORT.md](docs/REPORT.md) | the short, plain-language report: what was built, what is proven, what is not |
 | [docs/TECHNICAL.md](docs/TECHNICAL.md) | the full technical report |
 | [docs/RESULTS.md](docs/RESULTS.md) | every test with its measured numbers |
-| [docs/ADDING-INPUT-DESIGN.md](docs/ADDING-INPUT-DESIGN.md) | adding mouse and keyboard input: what is built (simulation only) and what is not |
+| [docs/ADDING-INPUT-DESIGN.md](docs/ADDING-INPUT-DESIGN.md) | adding mouse and keyboard input: what is built, what is not, and what was measured against real mice on a board (section 9) |
 | [docs/KM-COMMANDS.md](docs/KM-COMMANDS.md) | the command list (MAKCU / Medius style) |
 | [docs/APPS.md](docs/APPS.md) | the two PC programs in `apps/` (Rust) |
 | [docs/CH343-LINK.md](docs/CH343-LINK.md) | control link over a CH343 serial chip (built-in Windows driver): simulation and place-and-route only |
@@ -77,13 +81,13 @@ Python; no vendor simulator is used.
 
 ## Cynthion r1.4
 
-Not yet run on a board.
+What has and has not run on a board is in docs/HARDWARE-BRINGUP.md.
 
 | Port | Use |
 |---|---|
 | CONTROL (USB-C) | to the PC (host side of the relay); also the port the FPGA is loaded through |
 | TARGET-A (USB-A) | the USB device, e.g. a mouse; powered from the PC's VBUS on CONTROL |
-| AUX (USB-C) | kept for a control interface; its PHY is held in reset |
+| AUX (USB-C) | with `--usb-port`: the command port for the second PC, a USB serial port made in the FPGA (use a USB-A to USB-C cable). Otherwise its PHY is held in reset |
 | TARGET-C | not used (it shares the TARGET PHY with TARGET-A) |
 
 CONTROL is shared with the board's debug controller (Apollo). After `apollo configure`

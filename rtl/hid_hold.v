@@ -85,12 +85,19 @@ module hid_hold (
     input  wire [5:0]   m_btn_off,
     input  wire [4:0]   m_btn_n,
     input  wire         add_moving,     // movement or wheel is waiting
+    input  wire         add_empty,      // a report with no movement in it is asked for
     input  wire         m_want,         // anything is to be changed in a mouse report
     input  wire         k_want,         //   ... in a keyboard report
     input  wire [4:0]   btn_set,
     input  wire [4:0]   btn_clr,
     input  wire [47:0]  key_add,
     input  wire [31:0]  key_blk,
+
+    // hid_map's layouts follow the chosen entries a few clocks late.  A new layout is
+    // not taken while a report of ours may be on its way (lay_hold), and nothing is
+    // changed or made for an entry until its layout has arrived.
+    input  wire         lay_pend,       // hid_map: a new layout is arriving or waiting
+    output wire         lay_hold,
 
     // device -> host stream as hid_hs_rewrite and hs_channel are to see it
     output reg          s_sop,
@@ -127,13 +134,15 @@ module hid_hold (
     output reg  [2:0]   ev_slot,
 
     output reg  [2:0]   m_slot,         // endpoint-table entry of the chosen mouse
+    output reg  [2:0]   k_slot,         //   and keyboard
     output wire         m_have_o,
     output reg  [15:0]  n_changed,      // reports changed or made, and taken by the host
     output reg  [7:0]   n_lost          // reports changed or made, and not taken
 );
     localparam [7:0] PID_IN = 8'h69, PID_SETUP = 8'h2D, PID_SPLIT = 8'h78,
                      PID_DATA0 = 8'hC3, PID_DATA1 = 8'h4B, PID_MDATA = 8'h0F,
-                     PID_ACK = 8'hD2, PID_NAK = 8'h5A, PID_STALL = 8'h1E, PID_NYET = 8'h96;
+                     PID_ACK = 8'hD2, PID_NAK = 8'h5A, PID_STALL = 8'h1E, PID_NYET = 8'h96,
+                     PID_SOF = 8'hA5;
     localparam [1:0] K_KBD = 2'd1, K_MOUSE = 2'd2;
     localparam [1:0] EM_NONE = 2'd0, EM_HEAD = 2'd1, EM_MADE = 2'd2, EM_HSK = 2'd3;
 
@@ -152,7 +161,6 @@ module hid_hold (
     // The chosen mouse and keyboard: the first configured entry of that kind, or the
     // entry named by sel_m / sel_k.
     reg        m_have, k_have;
-    reg [2:0]  k_slot;
     reg        n_m_have, n_k_have;
     reg [2:0]  n_m_slot, n_k_slot;
     integer    i;
@@ -188,6 +196,13 @@ module hid_hold (
     end
     reg  [6:0]  plen   [0:31];          // payload length of {entry, page}
     reg  [7:0]  pfirst [0:31];          //   and its first byte (the report ID, if any)
+    // The armed entry's two candidate reports (head of the queue, and the last one sent
+    // that a made report copies), read a clock ahead so the report decision does not wait
+    // on this memory.  The device cannot answer a poll in the clock after its IN token
+    // (bus turn-around), and an entry's pages do not change between arming it and its
+    // answer, so these are in step by the time the decision is made.
+    reg  [6:0]  pre_hlen, pre_llen;     // length of the head page / the last-sent page
+    reg  [7:0]  pre_hfst, pre_lfst;     //   and their first byte
 
     // -------------------------------------------------------------- per-entry state
     reg  [7:0]  slot_ok;                // a configured endpoint
@@ -201,6 +216,10 @@ module hid_hold (
     reg  [7:0]  h_tog;                  // the host's next PID is DATA1
     reg  [7:0]  redo_made;              // a made report went out and was not ACKed: the
                                         //   host may have it, so it goes again first
+    reg  [7:0]  hd_sent;                // a queued (device) report went out and was not yet
+                                        //   taken: its retransmits must match the first send,
+                                        //   so new input is not folded into them -- the host
+                                        //   may already hold the first copy (DATA toggle)
     reg  [7:0]  md_v;                   // split: first piece of a report is here
     reg  [6:0]  md_n    [0:7];          //   that many bytes
     reg  [1:0]  sp_sent [0:7];          // split: handed over, waits for the next start-split
@@ -244,7 +263,23 @@ module hid_hold (
     reg         take_out;               // m_start given, nothing after it yet
     reg         take_kept;              // the take went out and was not ACKed (m_hold)
     reg         sp_take;                // split: a held take waits for the next start-split
-    reg  [2:0]  m_slot_q;
+    reg  [2:0]  m_slot_q, k_slot_q;
+    reg  [2:0]  m_set, k_set;           // not 0: that entry's layout is still on its way
+
+    // -------------------------------------------------------------- the mouse's beat
+    // A mouse set to a lower rate than it is polled at answers every 2nd, 4th, 8th or 16th
+    // poll and NAKs the rest.  A report made here in place of a NAK has to land on that
+    // beat as well.  bt_ph counts microframes since the host last took a report of the
+    // mouse's own.  Each such gap is sorted by its lowest set bit; every 64 of them, the
+    // smallest step that 8 or more of them had becomes the beat (bt_mask = beat - 1).  A
+    // mouse reporting in every microframe, or at uneven times, gives odd gaps and a beat
+    // of 1: no change.  Gaps after a pause (48 microframes or more) are left out.
+    reg  [3:0]  bt_ph;
+    reg  [1:0]  bt_wrap;
+    reg  [3:0]  bt_c0, bt_c1, bt_c2, bt_c3;
+    reg  [5:0]  bt_n;
+    reg  [3:0]  bt_mask;
+    reg         on_beat;
 
     // -------------------------------------------------------------- the armed entry
     wire [1:0]  a_cnt   = cnt[arm_slot];
@@ -252,7 +287,14 @@ module hid_hold (
     wire        a_is_m  = m_have && arm_slot == m_slot;
     wire        a_is_k  = k_have && arm_slot == k_slot && !a_is_m;
     wire        a_make  = last_v[arm_slot] &&
-                          ((a_is_m && (add_moving || dirty_m)) || (a_is_k && dirty_k));
+                          ((a_is_m && m_set == 3'd0 && (add_moving || dirty_m)) ||
+                           (a_is_k && k_set == 3'd0 && dirty_k));
+    // An empty report on request: only in place of the mouse's NAK, and not behind a hub.
+    // It is left out of early_now, so it never goes in front of a report of the mouse's
+    // own; that report uses the request up instead.
+    wire        a_empty = last_v[arm_slot] && a_is_m && m_set == 3'd0 && add_empty && !arm_cs;
+    // In place of a NAK the mouse's report is made only on the mouse's own beat (below).
+    wire        a_beat  = !a_is_m || arm_cs || on_beat;
     wire        hold_now  = en && arm_v && slot_ok[arm_slot] && !big[arm_slot];
     wire        d_is_data = d_data == PID_DATA0 || d_data == PID_DATA1;
     wire        d_is_md   = d_data == PID_MDATA && arm_cs;
@@ -266,7 +308,8 @@ module hid_hold (
     wire [1:0]  rep_now   = !d_is_hsk                     ? EM_NONE :
                             d_data == PID_NYET            ? (a_again ? a_sent : EM_NONE) :
                             owed_now != EM_NONE           ? owed_now :
-                            (d_data == PID_NAK && a_make) ? EM_MADE : EM_NONE;
+                            (d_data == PID_NAK && a_beat && (a_make || a_empty)) ? EM_MADE :
+                                                                                  EM_NONE;
     // in place of the device's report, as it starts (not behind a hub)
     wire [1:0]  early_now = (!d_is_data || arm_cs)        ? EM_NONE :
                             owed_now != EM_NONE           ? owed_now :
@@ -342,9 +385,14 @@ module hid_hold (
     reg  [1:0]  em_kind;
     reg         em_can, em_g;
     reg  [6:0]  em_len;
+    reg  [7:0]  em_fst;
     reg         pop_c;
     reg  [1:0]  lc;
     integer     e;
+
+    // a report of ours may be decided on or on its way through hid_hs_rewrite: from the
+    // IN token to a held endpoint until the end of our packet
+    assign lay_hold = arm_v || capturing || eop_q || e_st != E_IDLE || s_rpt;
 
     always @(posedge clk) begin
         m_start   <= 1'b0;
@@ -373,8 +421,30 @@ module hid_hold (
         m_slot   <= n_m_slot;
         k_slot   <= n_k_slot;
         m_slot_q <= m_slot;
+        k_slot_q <= k_slot;
+        // Another entry was chosen, or a new layout came for the chosen one.  hid_map's
+        // layout follows m_slot / k_slot a few clocks later (usb_sniffer's store, then
+        // hid_map), and later still while a report is on its way (lay_hold).  Nothing is
+        // changed or made for that kind until it is there.
+        if (rst || !en)                         m_set <= 3'd0;
+        else if (m_slot != m_slot_q)            m_set <= 3'd5;
+        else if (lay_pend)                      begin if (m_set == 3'd0) m_set <= 3'd1; end
+        else if (m_set > 3'd1)                  m_set <= m_set - 3'd1;
+        else if (m_set == 3'd1 && !lay_hold)    m_set <= 3'd0;
+        if (rst || !en)                         k_set <= 3'd0;
+        else if (k_slot != k_slot_q)            k_set <= 3'd5;
+        else if (lay_pend)                      begin if (k_set == 3'd0) k_set <= 3'd1; end
+        else if (k_set > 3'd1)                  k_set <= k_set - 3'd1;
+        else if (k_set == 3'd1 && !lay_hold)    k_set <= 3'd0;
         for (e = 0; e < 8; e = e + 1)
             slot_ok[e] <= ep_table[24*e + 23] && ep_table[24*e + 22];
+
+        // the armed entry's head and last-sent reports, read a clock ahead (see the decl):
+        // the report decision then reads these registers, not the page memory.
+        pre_hlen <= plen  [{arm_slot, pg_head[arm_slot]}];
+        pre_hfst <= pfirst[{arm_slot, pg_head[arm_slot]}];
+        pre_llen <= plen  [{arm_slot, pg_last[arm_slot]}];
+        pre_lfst <= pfirst[{arm_slot, pg_last[arm_slot]}];
 
         // the device's stream, one clock later, unless the packet is held back
         s_sop   <= d_sop   && !supp_now;
@@ -383,29 +453,68 @@ module hid_hold (
         s_err   <= d_err   && !supp;
         s_data  <= d_data;
 
+        on_beat <= (bt_ph & bt_mask) == 4'd0;
+
         if (rst || !en) begin
+            bt_ph <= 4'd0;  bt_wrap <= 2'd0;  bt_n <= 6'd0;  bt_mask <= 4'd0;
+            bt_c0 <= 4'd0;  bt_c1 <= 4'd0;  bt_c2 <= 4'd0;  bt_c3 <= 4'd0;
             tk_n <= 2'd3;  tk_pid <= 8'd0;  sp_tok <= 1'b0;  sp_sc <= 1'b0;  sp_tsc <= 1'b0;
             arm_v <= 1'b0;  su <= 2'd0;
             supp <= 1'b0;  capturing <= 1'b0;
             e_st <= E_IDLE;  await_ack <= 1'b0;
-            big <= 8'd0;  last_v <= 8'd0;  d_tog_v <= 8'd0;  h_tog <= 8'd0;  md_v <= 8'd0;
-            redo_made <= 8'd0;  sp_go <= 8'd0;  sp_can <= 8'd0;
-            for (e = 0; e < 8; e = e + 1) begin
-                cnt[e] <= 2'd0;  sp_sent[e] <= 2'd0;
-            end
+            sp_go <= 8'd0;  sp_can <= 8'd0;
             btn_snap <= 10'd0;  key_snap <= 80'd0;
             sp_take <= 1'b0;  take_kept <= 1'b0;
             if (take_out) m_lost <= 1'b1;
             take_out <= 1'b0;
             s_sop <= 1'b0;  s_valid <= 1'b0;  s_eop <= 1'b0;  s_err <= 1'b0;
+            // Data toggles, stored reports and their counts are persistent endpoint
+            // state.  USB keeps them across a suspend (en low) and clears them only on a
+            // bus reset or a re-configuration -- the latter handled per-endpoint by the
+            // slot_ok / su_mask path in the else branch, and a bus reset re-enumerates
+            // (slot_ok drops, su_mask fires) so it clears them there too.  Clear here on
+            // rst only: clearing on a mere en-low loses the queued report and flips the
+            // toggle on resume, and the host then rejects the resumed report forever.
             if (rst) begin
+                big <= 8'd0;  last_v <= 8'd0;  d_tog_v <= 8'd0;  h_tog <= 8'd0;  md_v <= 8'd0;
+                redo_made <= 8'd0;  hd_sent <= 8'd0;
+                for (e = 0; e < 8; e = e + 1) begin
+                    cnt[e] <= 2'd0;  sp_sent[e] <= 2'd0;
+                end
                 n_changed <= 16'd0;  n_lost <= 8'd0;
             end
         end else begin
             // ------------------------------------------------ the host took a report
             // (first, so that a report stored in this same clock goes on top of it)
+            // ------------------------------------------------ the mouse's beat
+            if (h_sop && h_data == PID_SOF) begin
+                bt_ph <= bt_ph + 4'd1;
+                if (bt_ph == 4'd15 && bt_wrap != 2'd3) bt_wrap <= bt_wrap + 2'd1;
+            end
+            if (cf_v && !cf_made && m_have && cf_slot == m_slot) begin
+                bt_ph   <= 4'd0;
+                bt_wrap <= 2'd0;
+                if (bt_wrap != 2'd3) begin
+                    bt_n <= bt_n + 6'd1;
+                    if (bt_n == 6'd63) begin
+                        bt_mask <= bt_c0[3] ? 4'd0 : bt_c1[3] ? 4'd1 :
+                                   bt_c2[3] ? 4'd3 : bt_c3[3] ? 4'd7 : 4'd15;
+                        bt_c0 <= 4'd0;  bt_c1 <= 4'd0;  bt_c2 <= 4'd0;  bt_c3 <= 4'd0;
+                    end else if (bt_ph[0]) begin
+                        if (!bt_c0[3]) bt_c0 <= bt_c0 + 4'd1;
+                    end else if (bt_ph[1]) begin
+                        if (!bt_c1[3]) bt_c1 <= bt_c1 + 4'd1;
+                    end else if (bt_ph[2]) begin
+                        if (!bt_c2[3]) bt_c2 <= bt_c2 + 4'd1;
+                    end else if (bt_ph[3]) begin
+                        if (!bt_c3[3]) bt_c3 <= bt_c3 + 4'd1;
+                    end
+                end
+            end
+
             if (cf_v) begin
-                h_tog[cf_slot] <= !h_tog[cf_slot];
+                h_tog[cf_slot]   <= !h_tog[cf_slot];
+                hd_sent[cf_slot] <= 1'b0;       // this report is taken; the next is fresh
                 if (cf_made) begin
                     redo_made[cf_slot] <= 1'b0;
                 end else if (cnt[cf_slot] != 2'd0) begin
@@ -528,17 +637,32 @@ module hid_hold (
             end
 
             // ------------------------------------------------ start our packet to the host
+            // The report's length and first byte come from the registers read a clock
+            // ahead (pre_*), not the page memory, so this decision is off that read's path.
+            // em_sl is always the armed entry (the IN path, or the capture that followed
+            // it), whose head and last-sent pages have not changed since it was armed, so
+            // the registers hold exactly plen/pfirst of {em_sl, em_pg}.
             em_pg   = (em_what == EM_MADE) ? pg_last[em_sl] : pg_head[em_sl];
-            em_len  = plen[{em_sl, em_pg}];
+            em_len  = (em_what == EM_MADE) ? pre_llen : pre_hlen;
+            em_fst  = (em_what == EM_MADE) ? pre_lfst : pre_hfst;
             em_kind = (m_have && em_sl == m_slot) ? K_MOUSE :
                       (k_have && em_sl == k_slot) ? K_KBD : 2'd0;
             // a report of the chosen mouse or keyboard that can be changed: its own
             // report ID, and a length that hid_hs_rewrite can count
             em_can  = em_len != 7'd0 && em_len < 7'd64 &&
-                      (em_kind == K_MOUSE ? (m_id == 8'd0 || pfirst[{em_sl, em_pg}] == m_id) :
-                       em_kind == K_KBD   ? (k_id == 8'd0 || pfirst[{em_sl, em_pg}] == k_id) : 1'b0);
+                      (em_kind == K_MOUSE ? (m_set == 3'd0 &&
+                                             (m_id == 8'd0 || em_fst == m_id)) :
+                       em_kind == K_KBD   ? (k_set == 3'd0 &&
+                                             (k_id == 8'd0 || em_fst == k_id)) : 1'b0);
+            // A queued report that was already sent and is being re-sent (hd_sent) must
+            // match its first copy, which the host may already hold.  So a retransmit
+            // carries only a take that is being kept (take_kept, from that same first
+            // copy); newly arrived movement or a button change is not folded in -- it
+            // waits for the next fresh report.
             em_g    = em_can && (em_what == EM_MADE ||
-                                 (em_kind == K_MOUSE ? (m_want || dirty_m || take_kept) : k_want));
+                                 (em_kind == K_MOUSE ?
+                                    (hd_sent[em_sl] ? take_kept : (m_want || dirty_m || take_kept)) :
+                                    k_want));
             if (do_em) begin
                 e_slot <= em_sl;
                 e_cs   <= em_cs;
@@ -619,6 +743,9 @@ module hid_hold (
                         wa_go     <= e_go;
                         wa_can    <= e_can;
                         wa_kind   <= e_kind;
+                        // a queued (device) report is now out and awaiting its ACK: freeze
+                        // its content so a retransmit (ACK lost) matches this first copy
+                        if (!e_made) hd_sent[e_slot] <= 1'b1;
                     end
                 end
                 E_HPID: begin
@@ -717,6 +844,7 @@ module hid_hold (
                     d_tog_v[e]   <= 1'b0;
                     h_tog[e]     <= 1'b0;
                     redo_made[e] <= 1'b0;
+                    hd_sent[e]   <= 1'b0;
                     md_v[e]      <= 1'b0;
                     sp_sent[e]   <= 2'd0;
                     big[e]       <= 1'b0;

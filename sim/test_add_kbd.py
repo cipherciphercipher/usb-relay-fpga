@@ -32,7 +32,7 @@ import pytest
 from bench import MS, US
 from usbdev import UsbFunction, device_desc, config_desc, hid_interface, KBD_REPORT_DESC
 import test_hs
-from test_add_hs import AddPort, send, poll1, GAP
+from test_add_hs import AddPort, send, burst, poll1, GAP
 from test_parser import ParserTap
 
 # consumer control (ID 2, one 16-bit usage), then a keyboard (ID 6): modifier byte,
@@ -138,8 +138,21 @@ def test_two_interfaces_each_keeps_its_own_layout(boot_first, record):
     ep_b, ep_n = (1, 2) if boot_first else (2, 1)
     slot = {ep_b: ep_b - 1, ep_n: ep_n - 1}             # table entries are filled in order
 
-    def unchanged(ep, r):
-        assert (yield from send(b, [r], ep)) == [r], (ep, r.hex())
+    def chosen(ep, sent, want):
+        """The chosen keyboard: its report arrives transformed (W added, A blocked, LCTRL
+        in the modifier byte) as `want`.  Under the one-poll hold the relay may also send a
+        report of its own ahead of it (when W is first added or the keyboard is switched);
+        every report is in THIS keyboard's own layout, so each is the right length."""
+        got = yield from burst(b, [sent], ep)
+        assert want in got, (ep, sent.hex(), [x.hex() for x in got])
+        assert all(len(g) == len(want) for g in got), (ep, [x.hex() for x in got])
+
+    def passes(ep, r):
+        """A non-chosen keyboard or a consumer report: it reaches the host unchanged (a
+        relay-made report of the same layout may ride ahead of it); never the wrong length."""
+        got = yield from burst(b, [r], ep)
+        assert r in got, (ep, r.hex(), [x.hex() for x in got])
+        assert all(len(g) == len(r) for g in got), (ep, [x.hex() for x in got])
 
     def go():
         yield from test_hs.bring_up(b)
@@ -157,28 +170,24 @@ def test_two_interfaces_each_keeps_its_own_layout(boot_first, record):
             yield 60 * US
             first = 1 if which is None else which        # None: the first keyboard found
             if first == ep_b:
-                got = yield from send(b, [boot(0x00, A, D)], ep_b)
-                assert got == [boot(0x01, W, D)], got[0].hex()
+                # boot layout: A blocked, W added, LShift... + LCtrl in the modifier byte
+                yield from chosen(ep_b, boot(0x00, A, D), boot(0x01, W, D))
                 # LShift + LAlt held: 0x06 is also the report ID of the other interface
-                got = yield from send(b, [boot(0x06)], ep_b)
-                assert got == [boot(0x07, W)], got[0].hex()
-                yield from unchanged(ep_n, id6(0x02, [A], [A, D]))
+                yield from chosen(ep_b, boot(0x06), boot(0x07, W))
+                yield from passes(ep_n, id6(0x02, [A], [A, D]))
             else:
+                # NKRO layout: A blocked in both the key array and the bitmap, W added there
                 if which is not None:
-                    # Just chosen, and the last report seen on this endpoint was the
-                    # consumer one: the length of the keyboard report is not known,
-                    # so one keyboard report passes as it is before keys are added.
-                    yield from unchanged(ep_n, id6(0x02, [A, D], [A, D]))
-                got = yield from send(b, [id6(0x02, [A, D], [A, D])], ep_n)
-                assert got == [id6(0x03, [0, D], [D, W])], got[0].hex()
-                yield from unchanged(ep_b, boot(0x00, A, D))
-            yield from unchanged(ep_n, CONSUMER)
+                    yield from chosen(ep_n, id6(0x02, [A, D], [A, D]), id6(0x03, [0, D], [D, W]))
+                yield from chosen(ep_n, id6(0x02, [A, D], [A, D]), id6(0x03, [0, D], [D, W]))
+                yield from passes(ep_b, boot(0x00, A, D))
+            yield from passes(ep_n, CONSUMER)
 
         add.key(5, 0)
         add.key(6, 0)
         yield 60 * US
-        yield from unchanged(ep_b, boot(0x00, A, D))
-        yield from unchanged(ep_n, id6(0x02, [A, D], [A, D]))
+        yield from passes(ep_b, boot(0x00, A, D))
+        yield from passes(ep_n, id6(0x02, [A, D], [A, D]))
 
     b.run(go(), 800 * MS)
     assert b.host.crc_errors == 0 and b.func.stats["retry"] == 0
@@ -255,13 +264,26 @@ def test_keyboard_chosen_at_any_moment(record):
         for n in range(150):
             for ep in rng.sample((1, 2), 2):
                 mod = rng.randrange(8)
-                if ep == 1:
-                    r, w = boot(mod, D), boot(mod, D, W)
-                else:
-                    r, w = id6(mod, [D], [D]), id6(mod, [D], [D, W])
-                got = (yield from send(b, [r], ep))[0]
-                assert got in (r, w), (n, ep, got.hex())
-                seen[ep][got == w] += 1
+                b.func.queue(ep, boot(mod, D) if ep == 1 else id6(mod, [D], [D]))
+                # Under the one-poll hold a report arrives a poll late, and the relay may
+                # also make its own report (last report + W) when W is first added or the
+                # keyboard is switched, so an exact per-report pairing no longer holds.  The
+                # guarantee this test is really about is layout integrity: every report on
+                # an endpoint is in THAT endpoint's own layout -- right length and report
+                # id, the device's keys in their own bytes and W (the only added key) in its
+                # own place -- never the other interface's layout or length.  Count how many
+                # carry W (changed) vs not (unchanged); both must occur on both endpoints.
+                for g in (yield from b.host.poll(1, ep, 1, GAP, max_polls=4)):
+                    if ep == 1:                                   # boot layout: 8 bytes
+                        assert len(g) == 8 and g[1] == 0, (n, ep, g.hex())
+                        assert set(g[2:]) <= {0, D, W, F}, (n, ep, g.hex())
+                        changed = W in g[2:]
+                    else:                                         # id6 layout: 28 bytes, report 6
+                        assert len(g) == 28 and g[0] == 6, (n, ep, g.hex())
+                        bits = [u for u in range(0xA0) if (g[8 + u // 8] >> (u % 8)) & 1]
+                        assert set(bits) <= {D, W, F} and set(g[2:8]) <= {0, D}, (n, ep, g.hex())
+                        changed = bool((g[8 + W // 8] >> (W % 8)) & 1)
+                    seen[ep][changed] += 1
         st["on"] = False
 
     b.run(go(), 1500 * MS)

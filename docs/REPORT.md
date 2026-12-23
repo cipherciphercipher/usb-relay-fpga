@@ -4,9 +4,12 @@ This is the short, plain-language report. The full detail is in
 [TECHNICAL.md](TECHNICAL.md), and every test with its numbers is in
 [RESULTS.md](RESULTS.md).
 
-**Read this first:** there is no board yet, so nothing here has run on real hardware.
-"Works" below means two things only: it works in a detailed simulation, and it fits the
-real chip with timing to spare. Section 7 lists what only a board can tell.
+**Read this first:** almost everything here is from simulation. "Works" below means two
+things only: it works in a detailed simulation, and it fits the real chip with timing to
+spare. The one exception is the relay itself, which has now passed a high-speed mouse to a
+PC on a Cynthion r1.4; adding input has not been run on a board. What ran, what did not
+and what had to change is in [HARDWARE-BRINGUP.md](HARDWARE-BRINGUP.md). Section 7 lists
+what only a board can tell.
 
 ## 1. What it is
 

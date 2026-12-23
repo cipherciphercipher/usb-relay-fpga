@@ -440,7 +440,7 @@ from bench import MS, US                                        # noqa: E402
 from usbdev import make_mouse, mouse_report                     # noqa: E402
 import test_hs                                                  # noqa: E402
 import test_parser                                              # noqa: E402
-from test_add_hs import send, poll1, unpack                     # noqa: E402
+from test_add_hs import send, poll1, unpack, burst              # noqa: E402
 
 
 class Both:
@@ -593,41 +593,48 @@ def test_whole_relay_high_speed_stream_matches_the_host(record, tmp_path):
             host.append(r)
             added.append(None if add is None else add + (synth,))
 
+        # burst() drains the relay fully after each step.  Under the one-poll hold the
+        # added input rides a report the relay MAKES; the mouse's own report (when it has
+        # one) follows unchanged on the next poll.  Every report, made or not, is in the
+        # stream with its own ADD frame (synth=1 marks a relay-made report).
         mine = [mouse_report(0, i, -i) for i in range(1, 6)]
-        for r in (yield from send(b, mine)):
+        g = yield from burst(b, mine)
+        assert g == mine                                    # nothing added yet
+        for r in g:
             got(r)
-        assert host == mine
 
-        yield from both.talk(b"km.move(7,9)")               # goes into the mouse's next report
-        b.func.queue(1, mouse_report(0, 1, 1))
-        r = yield from poll1(b)
-        assert unpack(r) == (0, 8, 10, 0)
-        got(r, (7, 9, 0, 0))
+        yield from both.talk(b"km.move(7,9)")               # goes into a made report; the
+        b.func.queue(1, mouse_report(0, 1, 1))              # mouse's own report follows
+        g = yield from burst(b, [], 1)
+        assert [unpack(r) for r in g] == [(0, 7, 9, 0), (0, 1, 1, 0)], [unpack(r) for r in g]
+        got(g[0], (7, 9, 0, 0), 1)
+        got(g[1])
         yield 5 * US
 
         yield from both.talk(b"km.move(-4,3)")              # mouse idle: the relay's own report
-        r = yield from poll1(b)
-        assert unpack(r) == (0, -4, 3, 0)
-        got(r, (-4, 3, 0, 0), 1)
+        g = yield from burst(b, [], 1)
+        assert [unpack(r) for r in g] == [(0, -4, 3, 0)], [unpack(r) for r in g]
+        got(g[0], (-4, 3, 0, 0), 1)
 
         yield from both.talk(b"km.left(1)km.move(100,0)")   # a held button, and the limit of 30
-        for want in (30, 30, 30, 10):
-            r = yield from poll1(b)
-            assert unpack(r) == (1, want, 0, 0)
-            got(r, (want, 0, 0, 1), 1)
+        g = yield from burst(b, [], 1)
+        assert [unpack(r) for r in g] == [(1, 30, 0, 0), (1, 30, 0, 0), (1, 30, 0, 0), (1, 10, 0, 0)]
+        for r, dx in zip(g, (30, 30, 30, 10)):
+            got(r, (dx, 0, 0, 1), 1)
         yield from both.talk(b"km.wheel(-2)")
         b.func.queue(1, mouse_report(0b100, 0, 0))          # the mouse's own button with it
-        r = yield from poll1(b)
-        assert unpack(r) == (0b101, 0, 0, -2)
-        got(r, (0, 0, -2, 1))
+        g = yield from burst(b, [], 1)
+        assert [unpack(r) for r in g] == [(1, 0, 0, -2), (5, 0, 0, 0)], [unpack(r) for r in g]
+        got(g[0], (0, 0, -2, 1), 1)                         # wheel added, left still held
+        got(g[1], (0, 0, 0, 1))                             # the mouse's own button, left added
         yield 5 * US
         yield from both.talk(b"km.left(0)")
-        r = yield from poll1(b)
-        assert unpack(r) == (0b100, 0, 0, 0)
-        got(r, (0, 0, 0, 0), 1)
+        g = yield from burst(b, [], 1)
+        assert [unpack(r) for r in g] == [(4, 0, 0, 0)], [unpack(r) for r in g]
+        got(g[0], (0, 0, 0, 0), 1)
 
         last = [mouse_report(0, 3, 3), mouse_report(0, -1, 0)]
-        for r in (yield from send(b, last)):
+        for r in (yield from burst(b, last)):
             got(r)
         yield from both.talk()
         out["frames"], out["text"] = both.take()

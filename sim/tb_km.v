@@ -28,6 +28,8 @@ module tb_km (
     input  wire        dev_attached,
     input  wire        add_moving,
     output wire [15:0] mv_spread,
+    output wire        mv_us,
+    output wire        mv_empty,
     output wire        cv_we,
     output wire [10:0] cv_addr,
     output wire [35:0] cv_data,
@@ -52,7 +54,7 @@ module tb_km (
         .key_usage(key_usage), .key_action(key_action),
         .phys_btn(phys_btn), .dev_attached(dev_attached), .add_moving(add_moving),
         .link_baud_set(1'b0), .link_baud(32'd0),
-        .mv_spread(mv_spread), .cv_we(cv_we), .cv_addr(cv_addr), .cv_data(cv_data),
+        .mv_spread(mv_spread), .mv_us(mv_us), .mv_empty(mv_empty), .cv_we(cv_we), .cv_addr(cv_addr), .cv_data(cv_data),
         .play_go(play_go), .play_addr(play_addr), .play_cnt(play_cnt), .play_stop(play_stop),
         .play_busy(play_busy), .ep_table(ep_table), .sel_m(sel_m), .sel_k(sel_k),
         .sel_set(1'b0), .sel_val(4'd0), .rx_idle()

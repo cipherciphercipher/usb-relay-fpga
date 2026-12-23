@@ -31,7 +31,7 @@ import usbcodec as uc
 from unit_sim import Unit
 
 INPUTS = ("en", "ep_table", "sel_m", "sel_k", "m_id", "k_id", "m_btn_off", "m_btn_n",
-          "add_moving", "m_want", "k_want", "btn_set", "btn_clr", "key_add", "key_blk")
+          "add_moving", "add_empty", "m_want", "k_want", "btn_set", "btn_clr", "key_add", "key_blk")
 STROBES = ("rst", "h_sop", "h_valid", "h_data", "d_sop", "d_valid", "d_data", "d_eop", "d_err")
 OUTPUTS = ("s_sop", "s_valid", "s_data", "s_eop", "s_err", "go", "go_kind", "go_len",
            "ov_btn_set", "ov_btn_clr", "ov_key_add", "ov_key_blk", "h_sop_o", "h_data_o",
@@ -83,6 +83,7 @@ class Hold:
         self.t_dsop = 0
         # hid_add_state, as far as the report cycle goes
         self.acc = 0                    # counts waiting
+        self.empty = False              # a report with no movement is asked for
         self.take = 0
         self.held = False
         self.out = False                # m_start given, nothing after it yet
@@ -103,7 +104,8 @@ class Hold:
     def tick(self, **kw):
         u = self.u
         u.set("add_moving", int(self.acc != 0))
-        u.set("m_want", int(self.acc != 0 or self.btn != (0, 0)))
+        u.set("add_empty", int(self.empty))
+        u.set("m_want", int(self.acc != 0 or self.empty or self.btn != (0, 0)))
         u.settle(**kw)
         if u.get("h_sop_o"):
             self.to_dev.append((u.get("h_data_o"), not kw.get("h_sop")))
@@ -144,6 +146,7 @@ class Hold:
             self.acc -= self.take
             self.take = 0
             self.held = False
+            self.empty = False
             self.marks.append("ack")
         elif lo:
             assert self.out, "m_lost without m_start"
@@ -539,6 +542,125 @@ def test_buttons_reach_the_host_without_a_report_from_the_mouse():
     assert r[1] == mouse(0b010, 0, 0) and r[2]["go"] and r[2]["btn"] == (0, 0)
     assert h.poll() == ("nak",)
     assert h.marks.count("start") == h.marks.count("ack") == 2
+
+
+def test_a_report_with_no_movement_when_asked_for():
+    """One report with no movement in place of the mouse's NAK, made from the mouse's last
+    report (its buttons kept); then quiet again.  A lost ACK repeats it, like any made
+    report."""
+    h = Hold()
+    e = h.eps[0]
+    h.empty = True
+    assert h.poll() == ("nak",)                     # no report yet to make one from
+    assert h.empty
+    h.empty = False
+    e.q = [mouse(0b100, 9, -9)]
+    h.poll()
+    h.poll()
+    assert h.poll() == ("nak",)
+    n0 = len(h.commits)
+    h.empty = True
+    r = h.poll()
+    assert r[1] == mouse(0b100, 0, 0) and r[2]["go"] and r[3]
+    assert not h.empty and h.take == 0
+    assert h.poll() == ("nak",)                     # once
+    h.empty = True
+    r = h.poll(host="ack_lost")
+    assert r[1] == mouse(0b100, 0, 0) and r[3]
+    r = h.poll()                                    # the same one again; the host drops it
+    assert r[1] == mouse(0b100, 0, 0) and not r[3]
+    assert not h.empty
+    assert h.poll() == ("nak",)
+    assert [c["made"] for c in h.commits[n0:]] == [1, 1]
+    assert h.stat()["lost"] == 1                    # the one whose ACK did not arrive
+
+
+def test_a_report_of_the_mouse_uses_the_request_up():
+    """With a report of the mouse's own on its way there is no report made in front of it
+    and none after it: the request went with the mouse's report, which is not changed."""
+    h = Hold()
+    e = h.eps[0]
+    e.q = [mouse(0b001, 1, 1)]
+    h.poll()
+    h.poll()
+    assert h.poll() == ("nak",)
+    h.empty = True
+    e.q = [mouse(0b001, 4, -6)]
+    got = []
+    for _ in range(4):
+        r = h.poll()
+        if r[0] == "data":
+            got.append(r[1])
+    assert got == [mouse(0b001, 4, -6)]
+    assert not h.empty
+
+
+def beat_run(h, every, reports=70):
+    """A mouse that answers one poll in `every`, polled in every microframe.  Returns the
+    microframe of the last report the host took."""
+    e = h.eps[0]
+    last = None
+    for i in range(reports * every + 2):    # (+2: the last report is taken a poll later)
+        h.host(uc.sof(i >> 3))
+        h.idle(4)
+        if i % every == 0 and i < reports * every:
+            e.q = [mouse(0, 1, 0)]
+        if h.poll()[0] == "data":
+            last = i
+    return last, reports * every + 2
+
+
+@pytest.mark.parametrize("every", [1, 2, 4, 8, 16])
+def test_made_reports_keep_the_beat_of_the_mouse(every):
+    """A mouse set to a lower rate answers every 2nd, 4th, 8th or 16th poll.  With that
+    mouse still, the reports made for added movement land on the same beat, not on
+    whichever poll comes first."""
+    h = Hold()
+    e = h.eps[0]
+    last, nxt = beat_run(h, every)
+    base = last + 70 * every                # some microframes with the mouse still
+    for i in range(nxt, base + 3):          # (base + 3: off the beat, unless it is 1)
+        h.host(uc.sof(i >> 3))
+        h.idle(4)
+        assert h.poll() == ("nak",)
+    h.acc = 300                             # three reports: 127, 127, 46
+    made = []
+    for i in range(base + 3, base + 3 + 5 * every):
+        h.host(uc.sof(i >> 3))
+        h.idle(4)
+        r = h.poll()
+        if r[0] == "data":
+            made.append(i)
+    assert len(made) == 3 and h.acc == 0
+    assert all((i - last) % every == 0 for i in made), (last, made)
+    assert [b - a for a, b in zip(made, made[1:])] == [every, every]
+    assert sum(g["take"] for g in e.got) == 300
+
+
+def test_the_beat_follows_a_mouse_whose_rate_changes():
+    """Set faster, the mouse is followed within 64 of its reports: nothing made is held
+    back for a beat the mouse no longer has."""
+    h = Hold()
+    last, nxt = beat_run(h, 8)
+    start = nxt
+    e = h.eps[0]
+    for i in range(start, start + 70):      # now a report in every microframe
+        h.host(uc.sof(i >> 3))
+        h.idle(4)
+        e.q = [mouse(0, 1, 0)]
+        h.poll()
+    for i in range(start + 70, start + 75):
+        h.host(uc.sof(i >> 3))
+        h.idle(4)
+        h.poll()
+    h.acc = 300
+    made = []
+    for i in range(start + 75, start + 85):
+        h.host(uc.sof(i >> 3))
+        h.idle(4)
+        if h.poll()[0] == "data":
+            made.append(i)
+    assert made == [start + 75, start + 76, start + 77]
 
 
 def test_keyboard_keys_and_report_ids():

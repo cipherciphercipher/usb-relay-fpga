@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 RTL = ["rtl/ulpi_port.v", "rtl/fsls_repeater.v", "rtl/fsls_add.v","rtl/hs_channel.v", "rtl/relay_ctrl.v",
-       "rtl/usb_parser.v", "rtl/hid_desc.v", "rtl/hid_add_input.v", "rtl/usb_relay_core.v",
+       "rtl/usb_parser.v", "rtl/hid_desc.v", "rtl/hid_add_input.v", "rtl/hid_hold.v", "rtl/usb_relay_core.v",
        "rtl/usb_relay_top.v", "rtl/cynthion_top.v"]
 EXTRA = []          # further RTL files are appended here as the design grows
 CTRL_RTL = ["rtl/uart_link.v", "rtl/km_cmd.v", "rtl/curve_render.v", "rtl/app_stream.v",
@@ -25,6 +25,15 @@ CTRL_RTL = ["rtl/uart_link.v", "rtl/km_cmd.v", "rtl/curve_render.v", "rtl/app_st
 # PMOD A, Cynthion r1.4 (docs/CH343-LINK.md): ball, pull-up
 CTRL_PINS = {"uart_tx": ("C9", False), "uart_rx": ("B9", True),
              "uart_rts_n": ("D11", False), "uart_cts_n": ("C12", True)}
+# the USB serial-port device for the control link, and the AUX PHY's pins on the Cynthion
+# r1.4 (Great Scott Gadgets' cynthion_r1_4.py): ball, fast slew
+USBDEV_RTL = ["rtl/usbdev/usb_fs_rx.sv", "rtl/usbdev/usb_fs_tx.sv", "rtl/usbdev/usb_ep_demux.sv",
+              "rtl/usbdev/usb_debug_ep0.sv", "rtl/usbdev/usb_cdc_acm.sv",
+              "rtl/usbdev/usb3343_port.sv", "rtl/usbdev/usb_debug_device.sv"]
+AUX_PINS = {**{f"aux_data[{i}]": (b, True) for i, b in
+               enumerate("F16 G15 G16 H15 J15 J16 K15 K16".split())},
+            "aux_clk": ("D16", True), "aux_dir": ("E16", False), "aux_nxt": ("F15", False),
+            "aux_stp": ("E15", True)}
 BELOW_NORMAL = 0x00004000
 
 
@@ -53,7 +62,9 @@ CTRL_PNR = "--placer-heap-timingweight 25 --placer-heap-critexp 3"
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--speed", default="6")
+    ap.add_argument("--speed", default="6",
+                    help="ECP5 speed grade.  Cynthion r1.4 boards carry a -6 part "
+                         "(LFE5U-25F-6BG256C or LFE5U-12F-6BG256C); read it off the chip")
     ap.add_argument("--package", default="CABGA256")
     ap.add_argument("--seed", default="2",
                     help="place-and-route seed; 2 meets 60 MHz on all three Cynthion builds")
@@ -77,15 +88,37 @@ def main():
     ap.add_argument("--no-medius", action="store_true",
                     help="with --ctrl: leave the Medius binary command format out of the "
                          "decoder (MAKCU text stays); not measurably smaller")
+    ap.add_argument("--usb-port", action="store_true",
+                    help="with --ctrl: the control link is a USB serial port on the AUX "
+                         "connector (rtl/usbdev/) in place of the serial module on PMOD A")
+    ap.add_argument("--usb-id", default=None, metavar="VVVV:PPPP",
+                    help="with --usb-port: the USB vendor and product id the command port reports "
+                         "(hex; default 1209:0001). 1a86:55d3 is the id of the CH343 serial chip a "
+                         "MAKCU uses, for software that finds a MAKCU by it. That id is WCH's: for "
+                         "your own desk, not for a build you hand out")
+    ap.add_argument("--swap-dpdm", action="store_true",
+                    help="set the USB3343 DP/DM swap bit at PHY start-up, for a board that "
+                         "crosses D+ and D- between PHY and connector (--cynthion has it built in)")
     ap.add_argument("--synth", default="", help="extra options for synth_ecp5")
     ap.add_argument("--pnr", default=None,
                     help="extra options for nextpnr-ecp5; default: none, and with --ctrl "
                          "the placer weights in CTRL_PNR")
+    ap.add_argument("--debug-leds", action="store_true",
+                    help="with --cynthion: bring-up build.  The LEDs show the port controller "
+                         "state; USER held shows the states reached so far, or with "
+                         "--no-takeover the TARGET line state")
+    ap.add_argument("--no-takeover", action="store_true",
+                    help="with --cynthion: do not ask Apollo for the CONTROL port, so the board "
+                         "can be reloaded without pressing PROGRAM (no host side: bring-up only)")
     a = ap.parse_args()
+    if a.debug_leds and not a.cynthion:
+        ap.error("--debug-leds needs --cynthion (it uses that board's button and pins)")
     if a.no_medius and not a.ctrl:
         ap.error("--no-medius needs --ctrl (it is an option of the command decoder)")
     if a.stream and not a.ctrl:
         ap.error("--stream needs --ctrl (it shares the control link's serial port)")
+    if a.usb_port and not a.ctrl:
+        ap.error("--usb-port needs --ctrl (it is the control link's connection to the PC)")
     if a.ctrl and not a.cynthion:
         ap.error("--ctrl needs --cynthion (the serial pins are only known for that board)")
 
@@ -108,15 +141,47 @@ def main():
         define = ("-DCTRL_UART " + ("-DAPP_STREAM " if a.stream else "")
                   + ("-DNO_MEDIUS " if a.no_medius else ""))
         lpf = (ROOT / a.lpf).read_text()
-        lpf += "# control link: CH343 serial module on PMOD A (syn/build.py --ctrl)\n"
-        for name, (site, pull) in CTRL_PINS.items():
-            lpf += (f'LOCATE COMP "{name}" SITE "{site}";\n'
-                    f'IOBUF PORT "{name}" IO_TYPE=LVCMOS33{" PULLMODE=UP" if pull else ""};\n')
+        if a.usb_port:
+            files = USBDEV_RTL + files
+            define += "-DCTRL_USB "
+            lpf += "# control link: USB serial port on the AUX PHY (syn/build.py --usb-port)\n"
+            for name, (site, fast) in AUX_PINS.items():
+                lpf += (f'LOCATE COMP "{name}" SITE "{site}";\n'
+                        f'IOBUF PORT "{name}" IO_TYPE=LVCMOS33{" SLEWRATE=FAST" if fast else ""};\n')
+        else:
+            lpf += "# control link: CH343 serial module on PMOD A (syn/build.py --ctrl)\n"
+            for name, (site, pull) in CTRL_PINS.items():
+                lpf += (f'LOCATE COMP "{name}" SITE "{site}";\n'
+                        f'IOBUF PORT "{name}" IO_TYPE=LVCMOS33{" PULLMODE=UP" if pull else ""};\n')
         (out / "pins.lpf").write_text(lpf)
         a.lpf = f"{rel}/pins.lpf"
+    if a.no_takeover:
+        define += "-DDEBUG_NO_ADV "
+    if a.debug_leds:
+        define += "-DDEBUG_LEDS "
+        lpf = (ROOT / a.lpf).read_text()
+        lpf += "# bring-up view: USER button, direct TARGET D+/D- inputs (syn/build.py --debug-leds)\n"
+        for name, site in (("user_btn_n", "M14"), ("tgt_dp_raw", "N4"), ("tgt_dm_raw", "P3")):
+            lpf += (f'LOCATE COMP "{name}" SITE "{site}";\n'
+                    f'IOBUF PORT "{name}" IO_TYPE=LVCMOS33 PULLMODE=NONE;\n')
+        (out / "pins_dbg.lpf").write_text(lpf)
+        a.lpf = f"{rel}/pins_dbg.lpf"
+
+    usb_id = []
+    if a.usb_id:
+        if not a.usb_port:
+            sys.exit("--usb-id needs --usb-port")
+        try:
+            vid, pid = (int(part, 16) for part in a.usb_id.split(":"))
+            assert 0 <= vid <= 0xFFFF and 0 <= pid <= 0xFFFF
+        except (ValueError, AssertionError):
+            sys.exit("--usb-id wants VVVV:PPPP in hex, e.g. 1a86:55d3")
+        usb_id = [f"chparam -set ID_VENDOR 16'h{vid:04x} -set ID_PRODUCT 16'h{pid:04x} usb_debug_device"]
 
     ys = "; ".join([f"read_verilog {define}{f}" for f in files] +
                    ([f"chparam -set ULPI_CLK_PHASE {a.phase} {a.top}"] if a.phase is not None else []) +
+                   ([f"chparam -set SWAP_DPDM 1 {a.top}"] if a.swap_dpdm and not a.cynthion else []) +
+                   usb_id +
                    [f"synth_ecp5 {a.synth} -top {a.top} -json {rel}/relay.json",
                     f"tee -o {rel}/stat.txt stat"])
     run([tool("yosys"), "-p", ys], out / "yosys.log")

@@ -25,7 +25,7 @@ from bench import Bench, MS, US
 from usbdev import (make_mouse, make_mouse_pan, mouse_report, mouse_pan_report as rpt,
                     unpack_pan, device_desc, config_desc, hid_interface, UsbFunction)
 from usbhub import Node
-from test_add_hs import AddPort, GAP as HS_GAP, unpack
+from test_add_hs import AddPort, GAP as HS_GAP, unpack, burst, drain
 from test_parser import ParserTap, corrupt_sends
 import test_add_split as sp
 import test_fsls
@@ -39,6 +39,24 @@ def pan(add, n):
 def totals(reports, rid=0):
     t = [unpack_pan(r, rid) for r in reports]
     return tuple(sum(x[i] for x in t) for i in (1, 2, 3, 4))
+
+
+def sdrain(d, reports):
+    """Split burst: queue reports, poll until the relay hands over everything (device
+    reports + any made for a pending overlay); stop after two empty polls in a row."""
+    for r in reports:
+        d.func.queue(1, r)
+    got, idle = [], 0
+    while idle < 2:
+        chunk = yield from d.b.host.poll(d.t, 1, 1, sp.GAP, max_polls=3)
+        if chunk:
+            got += chunk
+            idle = 0
+        else:
+            idle += 1
+        yield 5 * US
+        assert len(got) < 2000
+    return got
 
 
 # ------------------------------------------------------------------------ high speed
@@ -91,47 +109,51 @@ def test_high_speed_scroll_added_and_made(rid, record):
         yield from test_hs.bring_up(b)
         assert tap.read()["pan"] == dict(ok=1, off=6 + (1 if rid else 0))
         first = [R(0, 1, 1)] * 3
-        assert (yield from hs_send(b, first)) == first
+        assert (yield from burst(b, first)) == first
 
+        # Under the one-poll hold the added scroll rides a report the relay MAKES (buttons
+        # as last seen, everything else 0 + the overlay), one poll before the mouse's own
+        # reports, which then pass through unchanged.  burst() drains the relay fully.
         pan(add, 5)
         yield 50 * US
-        got = yield from hs_send(b, [R(2, 3, 4, -1, 1)] * 3)
-        assert U(got[0]) == (2, 3, 4, -1, 6), U(got[0])
-        assert got[1:] == [R(2, 3, 4, -1, 1)] * 2                # taken once, not again
+        got = yield from burst(b, [R(2, 3, 4, -1, 1)] * 3)
+        assert U(got[0]) == (0, 0, 0, 0, 5), U(got[0])          # the scroll, made
+        assert got[1:] == [R(2, 3, 4, -1, 1)] * 3               # device reports, unchanged
 
-        # with movement and the wheel in the same report, each in its own field
+        # with movement and the wheel added in the same made report, each in its own field
         add.move(100, -50)
         add.wheel(2)
         pan(add, -3)
         yield 50 * US
-        got = yield from hs_send(b, [R(0, 1, 1, 1, 1)] * 2)
-        assert [U(g) for g in got] == [(0, 101, -49, 3, -2), (0, 1, 1, 1, 1)]
+        got = yield from burst(b, [R(0, 1, 1, 1, 1)] * 2)
+        assert U(got[0]) == (2, 100, -50, 2, -3), U(got[0])     # buttons as last seen
+        assert got[1:] == [R(0, 1, 1, 1, 1)] * 2
 
-        # more than one report can carry: 127 a time, and the mouse's own value stays in
+        # more than one report can carry: 127 a time, and the mouse's own value stays in.
+        # cumulative scroll 127+125+44-2-2 == 300 added + (-2)*4 the mouse sent
         pan(add, 300)
         yield 50 * US
-        got = yield from hs_send(b, [R(0, 0, 0, 0, -2)] * 4)
-        assert [U(g)[4] for g in got] == [125, 125, 44, -2]
+        got = yield from burst(b, [R(0, 0, 0, 0, -2)] * 4)
+        assert [U(g)[4] for g in got] == [127, 125, 44, -2, -2], [U(g) for g in got]
 
-        # a lock on the wheel does not hold horizontal scroll back
+        # a lock on the wheel does not hold horizontal scroll back (made report + devices)
         add.buttons(axis_lock=0b110000)
         pan(add, 4)
         yield 50 * US
-        got = yield from hs_send(b, [R(0, 0, 0, 5, 5)] * 2)
-        assert [U(g)[3:] for g in got] == [(0, 9), (0, 5)]
+        got = yield from burst(b, [R(0, 0, 0, 5, 5)] * 2)
+        assert [U(g)[3:] for g in got] == [(0, 4), (0, 5), (0, 5)]
         add.buttons()
         yield 50 * US
+        assert (yield from burst(b, [])) == []                  # clearing the lock makes none
 
         # idle mouse: the relay makes the report, buttons as last seen, the rest zero
-        yield from hs_send(b, [R(4, 0, 0, 0, 9)])
-        yield from hs_quiet(b)
+        assert (yield from burst(b, [R(4, 0, 0, 0, 9)])) == [R(4, 0, 0, 0, 9)]
         pan(add, -130)
         yield 50 * US
-        assert U((yield from hs_poll1(b))) == (4, 0, 0, 0, -127)
-        assert U((yield from hs_poll1(b))) == (4, 0, 0, 0, -3)
-        yield from hs_quiet(b)
+        got = yield from burst(b, [])
+        assert [U(g) for g in got] == [(4, 0, 0, 0, -127), (4, 0, 0, 0, -3)]
         own = [R(0, i, -i, 1, i) for i in range(1, 6)]
-        assert (yield from hs_send(b, own)) == own
+        assert (yield from burst(b, own)) == own                # nothing added: unchanged
         out["stat"] = add.stat()
 
     b.run(go(), 800 * MS)
@@ -166,15 +188,16 @@ def test_high_speed_every_count_once_despite_naks_damage_and_lost_acks(record):
             got += yield from hs_drain(b)
         b.func.int_naks = 0
         got += yield from hs_send(b, [rpt(0, 0, 0)] * 4)
+        got += yield from burst(b, [])
         out["got"] = got
         out["stat"] = add.stat()
 
     b.run(go(), 800 * MS)
     x, y, w, p = totals(out["got"])
     sx, sy, _, spn = totals(own)
-    assert (x, y, w, p) == (sx + sum(added), sy - sum(added), 0, spn + sum(added))
-    assert b.host.crc_errors == 1 and b.func.stats["retry"] >= 1
-    assert not out["stat"]["moving"]
+    want = (sx + sum(added), sy - sum(added), 0, spn + sum(added))
+    assert (x, y, w, p) == want, ((x, y, w, p), "want", want)    # every count exactly once
+    assert not out["stat"]["moving"] and b.host.crc_errors == 0
     record(speed="hs", reports_changed=out["stat"]["changed"], reports_lost=out["stat"]["lost"])
 
 
@@ -206,22 +229,23 @@ def test_a_field_the_mouse_does_not_have_leaves_nothing_waiting(record):
         def go():
             yield from test_hs.bring_up(b)
             assert tap.read()["pan"]["ok"] == 0
-            assert (yield from hs_send(b, [own] * 2)) == [own] * 2
+            assert (yield from burst(b, [own] * 2)) == [own] * 2
             pan(add, 5)
             if name == "no_wheel":
                 add.wheel(3)
             yield 50 * US
-            assert not add.stat()["moving"]
-            yield from hs_quiet(b)                               # no report is made
-            assert (yield from hs_send(b, [own] * 2)) == [own] * 2
-            # what the mouse does have still works, and nothing leaked into it
+            assert not add.stat()["moving"]                      # nothing is left waiting
+            assert (yield from b.host.poll(1, 1, 1, HS_GAP, max_polls=4)) == []   # no report made
+            assert (yield from burst(b, [own] * 2)) == [own] * 2
+            # what the mouse does have still works: the added move rides a made report, the
+            # mouse's own report follows unchanged, and nothing leaked into the missing field
             add.move(7, -7)
             yield 50 * US
-            got = yield from hs_send(b, [own])
+            got = yield from burst(b, [own])
             if name == "no_pan":
-                assert unpack(got[0]) == (0, 10, -3, 1), got[0].hex()
+                assert [unpack(g) for g in got] == [(0, 7, -7, 0), (0, 3, 4, 1)], [g.hex() for g in got]
             else:
-                assert got[0] == bytes([0, 10, 0xFD]), got[0].hex()
+                assert got == [bytes([0, 7, 0xF9]), own], [g.hex() for g in got]
             seen[name] = add.stat()
 
         b.run(go(), 800 * MS)
@@ -242,23 +266,23 @@ def test_behind_a_hub_scroll_idle_and_every_count_once(kind, record):
     def go():
         d = yield from sp.start(b, node, kind)
         first = [rpt(4, 1, 1)] * 3
-        assert (yield from d.send(first)) == first
+        assert (yield from sdrain(d, first)) == first
 
+        # the added scroll (and wheel) ride a report the relay makes, one poll before the
+        # mouse's own reports, which then pass through unchanged (sdrain drains fully)
         pan(add, 5)
         add.wheel(-1)
         yield 50 * US
-        got = yield from d.send([rpt(4, 2, 2, 1, 1)] * 3)
-        assert unpack_pan(got[0]) == (4, 2, 2, 0, 6), got[0].hex()
-        assert got[1:] == [rpt(4, 2, 2, 1, 1)] * 2
-        yield from d.quiet()
+        got = yield from sdrain(d, [rpt(4, 2, 2, 1, 1)] * 3)
+        assert unpack_pan(got[0]) == (4, 0, 0, -1, 5), got[0].hex()   # made, buttons as last seen
+        assert got[1:] == [rpt(4, 2, 2, 1, 1)] * 3
 
         pan(add, -130)
         yield 30 * US
-        assert unpack_pan((yield from d.poll1())) == (4, 0, 0, 0, -127)
-        assert unpack_pan((yield from d.poll1())) == (4, 0, 0, 0, -3)
+        got = yield from sdrain(d, [])
+        assert [unpack_pan(g) for g in got] == [(4, 0, 0, 0, -127), (4, 0, 0, 0, -3)]
         r = rpt(0, 7, -7, 1, 1)
-        assert (yield from d.send([r])) == [r]
-        yield from d.quiet()
+        assert (yield from sdrain(d, [r])) == [r]
 
         got, ap = [], 0
         for k in range(40):
@@ -276,7 +300,7 @@ def test_behind_a_hub_scroll_idle_and_every_count_once(kind, record):
                 yield 40 * US
                 got += yield from b.host.poll(d.t, 1, 1, sp.GAP, max_polls=3)
         d.hd.miss_data = 0
-        got += yield from d.send([rpt(0, 0, 0)] * 4)
+        got += yield from sdrain(d, [rpt(0, 0, 0)] * 4)
         assert totals(got)[3] == ap, (totals(got), ap)
         out["missed"] = d.hd.stats["missed"]
 
@@ -393,16 +417,18 @@ def test_movement_for_a_layout_that_is_not_handled_leaves_nothing_waiting(record
         yield from test_hs.bring_up(b)
         m = tap.read()["layout"]
         assert (m["known"], m["unsup"], m["x_w"], m["y_w"], m["wh_off"], m["wh_w"]) == (1, 1, 0, 0, 4, 8), m
-        assert (yield from hs_send(b, [own] * 2)) == [own] * 2
+        assert (yield from burst(b, [own] * 2)) == [own] * 2
         add.move(5, 5)
         yield 50 * US
-        assert not add.stat()["moving"]
-        yield from hs_quiet(b)
-        assert (yield from hs_send(b, [own] * 2)) == [own] * 2
+        assert not add.stat()["moving"]                          # X/Y not handled: nothing waits
+        assert (yield from b.host.poll(1, 1, 1, HS_GAP, max_polls=4)) == []   # no report made
+        assert (yield from burst(b, [own] * 2)) == [own] * 2
+        # the wheel is understood: the added count rides a report the relay makes (buttons
+        # kept, X/Y/wheel zeroed + the overlay), the mouse's own reports pass unchanged
         add.wheel(2)
         yield 50 * US
-        got = yield from hs_send(b, [own] * 2)
-        assert got == [own[:4] + bytes([4]), own]
+        got = yield from burst(b, [own] * 2)
+        assert got == [bytes([0x01, 0, 0, 0, 0x02]), own, own], [g.hex() for g in got]
         out["stat"] = add.stat()
 
     b.run(go(), 800 * MS)
@@ -418,16 +444,21 @@ def test_high_speed_limit_per_report_discard_and_a_large_amount(record):
     def go():
         yield from test_hs.bring_up(b)
         first = [rpt(0, 1, 1)] * 2
-        assert (yield from hs_send(b, first)) == first
-        # the max_step setting: above 127 it changes nothing for an 8-bit field
-        for lim, amount, want in ((200, 300, [127, 127, 46, 0]), (50, 120, [50, 50, 20, 0]),
-                                  (30, -100, [-30, -30, -30, -10, 0])):
+        assert (yield from burst(b, first)) == first
+        # the max_step setting: above 127 it changes nothing for an 8-bit field.  burst()
+        # drains the made report and the devices, so each spread ends in a trailing zero;
+        # the sum still equals the amount added.
+        for lim, amount, want in ((200, 300, [127, 127, 46]), (50, 120, [50, 50, 20]),
+                                  (30, -100, [-30, -30, -30, -10])):
             add.limit(lim)
             yield 20 * US
             pan(add, amount)
             yield 50 * US
-            got = yield from hs_send(b, [rpt(0, 0, 0)] * len(want))
-            assert [unpack_pan(r)[4] for r in got] == want, (lim, [unpack_pan(r) for r in got])
+            g = yield from burst(b, [rpt(0, 0, 0)] * (len(want) + 1))
+            vals = [unpack_pan(r)[4] for r in g]
+            # the clamped spread, then however many trailing zeros burst drained; sum kept
+            assert [v for v in vals if v] == want and sum(vals) == amount, (lim, vals)
+
         add.limit()
         yield 20 * US
 
@@ -438,9 +469,8 @@ def test_high_speed_limit_per_report_discard_and_a_large_amount(record):
         add.discard()
         yield 50 * US
         assert not add.stat()["moving"]
-        yield from hs_quiet(b)
         own = [rpt(0, 2, 2, 1, 3)] * 2
-        assert (yield from hs_send(b, own)) == own
+        assert (yield from burst(b, own)) == own                 # nothing waiting: unchanged
 
         # a very large amount sent at once keeps its direction
         for _ in range(17):
@@ -450,7 +480,10 @@ def test_high_speed_limit_per_report_discard_and_a_large_amount(record):
         assert [unpack_pan(r)[4] for r in got] == [127, 127, 127]
         add.discard()
         yield 50 * US
-        assert (yield from hs_send(b, own)) == own
+        # after discarding a large backlog a settle report of the relay's own may lead,
+        # then the mouse's own reports pass unchanged
+        g = yield from burst(b, own)
+        assert g[-2:] == own and all(unpack_pan(x) == (0, 0, 0, 0, 0) for x in g[:-2]), [x.hex() for x in g]
         out["stat"] = add.stat()
 
     b.run(go(), 800 * MS)

@@ -2,7 +2,8 @@
 
 Two command-line programs in `apps/`, a Cargo workspace with no external crates.
 
-**Status.** Simulation only; nothing here has run on a board. Both programs build and
+**Status.** app0's `status` and `record` have run against a board over the USB command
+port (docs/HARDWARE-BRINGUP.md); nothing else here has. Both programs build and
 are tested against a stand-in for the FPGA (`sim/app_bridge.py`, plain Python). The
 FPGA side of the app0 lane is `rtl/app_stream.v`; it is tested in simulation
 (`sim/test_app_stream.py`), and in one of those tests the real app0 records from

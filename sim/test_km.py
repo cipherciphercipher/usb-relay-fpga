@@ -17,7 +17,7 @@ IN = ("mv_ready", "key_ready", "tx_ready", "phys_btn", "dev_attached", "add_movi
 ST = ("rst", "rx_data", "rx_valid")
 OUT = ("rx_ready", "tx_data", "tx_valid", "mv_valid", "mv_kind", "mv_now", "mv_x", "mv_y",
        "btn_force_on", "btn_force_off", "btn_lock", "axis_lock", "key_valid", "key_class",
-       "key_usage", "key_action", "mv_spread", "cv_we", "cv_addr", "cv_data", "play_go",
+       "key_usage", "key_action", "mv_spread", "mv_us", "mv_empty", "cv_we", "cv_addr", "cv_data", "play_go",
        "play_addr", "play_cnt", "play_stop", "sel_m", "sel_k")
 
 PRESS, RELEASE, BLOCK, UNBLOCK, RELEASE_ALL, UNBLOCK_ALL = 1, 0, 3, 4, 5, 6
@@ -59,7 +59,10 @@ class Km:
             if u.get("key_valid"):
                 ev.append(("key", u.get("key_usage"), u.get("key_action")))
             if u.get("mv_valid") and u.get("mv_spread"):
-                ev.append(("spread", u.get("mv_spread")))
+                if u.get("mv_us"):
+                    ev.append(("spread_us", u.get("mv_spread"), u.get("mv_empty")))
+                else:
+                    ev.append(("spread", u.get("mv_spread")))
             if u.get("cv_we"):
                 d = u.get("cv_data")
                 ev.append(("step", u.get("cv_addr"), d >> 24, (d >> 12) & 0xFFF, d & 0xFFF))
@@ -361,3 +364,23 @@ def test_key_number_above_255_is_refused():
     assert k.cmd("km.down(255)") == [("key", 0xFF, PRESS)]
     assert k.cmd("km.down(4)") == [("key", 0x04, PRESS)]
     assert k.cmd("km.multidown(4,5,6)") == [("key", u, PRESS) for u in (4, 5, 6)]
+
+
+def test_timed_steps_and_empty_reports(km):
+    # km.step(dt_us, dx, dy): a move spread over microseconds; (0, 0) ends in a report with
+    # no movement; one argument only waits
+    assert km.cmd("km.step(375,3,-2)") == [("mv", 0, 0, 3, -2), ("spread_us", 375, 0)]
+    assert km.cmd("km.step(65535,1,0)") == [("mv", 0, 0, 1, 0), ("spread_us", 65535, 0)]
+    assert km.cmd("km.step(250,0,0)") == [("mv", 0, 0, 0, 0), ("spread_us", 250, 1)]
+    assert km.cmd("km.step(250)") == [("mv", 0, 0, 0, 0), ("spread_us", 250, 0)]
+    # a plain move of nothing is passed on (the relay makes a report with no movement of it)
+    assert km.cmd("km.move(0,0)") == [("mv", 0, 0, 0, 0)]
+    # a move after a step is in milliseconds again
+    assert km.cmd("km.move(5,5,2)") == [("mv", 0, 0, 5, 5), ("spread", 2)]
+    # a stored step that ends in a report with no movement: dx = -2048, which no move may use
+    assert km.cmd("km.curve(7,375,0,0,1)") == [("step", 7, 375, 0x800, 0)]
+    for bad in ("km.step(0,1,1)", "km.step(65536,1,1)", "km.step(100,1)", "km.step()",
+                "km.step(100,1,1,1)", "km.curve(0,10,-2048,0)", "km.curve(0,10,1,0,1)",
+                "km.curve(0,10,0,0,2)", "km.curve(0,10,0,0,0)"):
+        reply, ev = km.run(bad + "\r\n")
+        assert ev == [] and b"ERR" in reply, bad

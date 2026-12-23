@@ -37,10 +37,21 @@ module ctrl_link #(
     input  wire        clk,
     input  wire        rst,
 
+`ifdef CTRL_USB
+    // the byte stream of a USB serial port outside this module (rtl/usbdev/), in place
+    // of the serial pins
+    input  wire [7:0]  usb_rx_data,
+    input  wire        usb_rx_valid,
+    output wire        usb_rx_ready,
+    output wire [7:0]  usb_tx_data,
+    output wire        usb_tx_valid,
+    input  wire        usb_tx_ready,
+`else
     input  wire        uart_rx,
     output wire        uart_tx,
     input  wire        uart_cts_n,
     output wire        uart_rts_n,
+`endif
 
     input  wire        dev_attached,
     input  wire [191:0] ep_table,       // from the core's report parser, for km.ep()
@@ -97,6 +108,16 @@ module ctrl_link #(
     assign tx_ready   = !s_sel && u_tx_ready;
     assign s_tx_ready = s_sel && u_tx_ready;
 
+`ifdef CTRL_USB
+    assign u_rx_data    = usb_rx_data;
+    assign u_rx_valid   = usb_rx_valid;
+    assign usb_rx_ready = u_rx_ready;
+    assign usb_tx_data  = u_tx_data;
+    assign usb_tx_valid = u_tx_valid;
+    assign u_tx_ready   = usb_tx_ready;
+    assign u_baud       = BAUD_DEFAULT;     // a USB serial port has no line rate: km.baud()
+    assign u_baud_chg   = 1'b0;             // reads back the default
+`else
     uart_link #(.CLK_HZ(CLK_HZ), .BAUD_DEFAULT(BAUD_DEFAULT)) u_uart (
         .clk(clk), .rst(rst),
         .uart_rx(uart_rx), .uart_tx(uart_tx), .uart_cts_n(uart_cts_n), .uart_rts_n(uart_rts_n),
@@ -107,9 +128,11 @@ module ctrl_link #(
         .cur_baud(u_baud), .baud_changed(u_baud_chg), .baud_err(), .err_overrun(), .err_frame(),
         .cnt_overrun(), .cnt_frame(), .rx_level(), .tx_level()
     );
+`endif
 
     wire        mv_valid, mv_now, key_valid, mv_ready;
     wire [15:0] mv_spread;
+    wire        mv_us, mv_empty;
     wire        cv_we, play_go, play_stop, play_busy;
     wire [10:0] cv_addr, play_addr;
     wire [35:0] cv_data;
@@ -135,7 +158,7 @@ module ctrl_link #(
         .key_usage(key_usage), .key_action(key_action),
         .phys_btn(a_stat[4:0]), .dev_attached(dev_attached), .add_moving(a_stat[5] || play_busy),
         .link_baud_set(u_baud_chg), .link_baud(u_baud),
-        .mv_spread(mv_spread), .cv_we(cv_we), .cv_addr(cv_addr), .cv_data(cv_data),
+        .mv_spread(mv_spread), .mv_us(mv_us), .mv_empty(mv_empty), .cv_we(cv_we), .cv_addr(cv_addr), .cv_data(cv_data),
         .play_go(play_go), .play_addr(play_addr), .play_cnt(play_cnt), .play_stop(play_stop),
         .play_busy(play_busy), .ep_table(ep_table), .sel_m(sel_m), .sel_k(sel_k),
         .sel_set(sel_set), .sel_val(sel_val), .rx_idle(km_idle)
@@ -170,7 +193,7 @@ module ctrl_link #(
     wire        to_rend = mv_valid && mv_kind == 2'd0 && mv_spread != 16'd0;
     wire        imm_ready, r_valid;
     wire [15:0] r_x, r_y;
-    wire [25:0] spread_us = mv_spread * US_PER_MS;
+    wire [25:0] spread_us = mv_us ? {10'd0, mv_spread} : mv_spread * US_PER_MS;
 
     curve_render #(.AW(11), .T_US(T_US)) u_curve (
         .clk(clk), .rst(rst),
@@ -178,7 +201,7 @@ module ctrl_link #(
         .play_go(play_go), .play_addr(play_addr), .play_cnt(play_cnt),
         .stop(play_stop || (mv_valid && mv_kind == 2'd3 && mv_ready)),
         .imm_valid(to_rend), .imm_ready(imm_ready), .imm_dt(spread_us[19:0]),
-        .imm_dx(mv_x), .imm_dy(mv_y),
+        .imm_dx(mv_x), .imm_dy(mv_y), .imm_empty(mv_empty),
         .mv_valid(r_valid), .mv_x(r_x), .mv_y(r_y),
         .busy(play_busy), .pos()
     );
@@ -187,7 +210,9 @@ module ctrl_link #(
 
     wire        o_valid = r_valid || (mv_valid && !to_rend);
     wire [1:0]  o_kind  = r_valid ? 2'd0  : mv_kind;
-    wire        o_now   = r_valid ? 1'b0  : mv_now;
+    // A move that comes whole from a command, as against a count the renderer hands out:
+    // hid_add_state gives each of those a report of its own.
+    wire        o_now   = r_valid ? 1'b0  : (mv_kind == 2'd0);
     wire [15:0] o_x     = r_valid ? r_x   : mv_x;
     wire [15:0] o_y     = r_valid ? r_y   : mv_y;
 

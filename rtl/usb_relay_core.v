@@ -35,6 +35,7 @@ module usb_relay_core #(
     parameter [23:0]  T_WTRSTHS   = 24'd12000,
     parameter [7:0]   H_OTG_CTRL  = 8'h00,
     parameter [7:0]   D_OTG_CTRL  = 8'h66,
+    parameter         SWAP_DPDM   = 1'b0,           // relay_ctrl: set the PHYs' DP/DM swap bit
     parameter         CLOCK_SUSPEND_M = 1'b1
 ) (
     input  wire       clk60,
@@ -68,6 +69,9 @@ module usb_relay_core #(
     output wire       st_dev_hs,        // device is high-speed capable
     output wire [1:0] st_dir,           // full/low speed: 00 idle, 01 host->device, 10 device->host
     output wire [5:0] st_ctrl,
+`ifdef DEBUG_LEDS
+    output wire [3:0] st_lines,         // serial-mode line state: {device D+, D-, host D+, D-}
+`endif
     output wire [7:0] st_drop_down,     // high-speed packets not passed on whole, host -> device
     output wire [7:0] st_drop_up,       //                                   device -> host
 
@@ -178,7 +182,7 @@ module usb_relay_core #(
         .T_ATTACH(T_ATTACH), .T_DETACH(T_DETACH), .T_PROBE(T_PROBE), .T_UCH(T_UCH),
         .T_WTHS(T_WTHS), .T_DEVCH(T_DEVCH), .T_CHIRP(T_CHIRP), .T_HSIDLE(T_HSIDLE),
         .T_WTRSTHS(T_WTRSTHS),
-        .H_OTG_CTRL(H_OTG_CTRL), .D_OTG_CTRL(D_OTG_CTRL)
+        .H_OTG_CTRL(H_OTG_CTRL), .D_OTG_CTRL(D_OTG_CTRL), .SWAP_DPDM(SWAP_DPDM)
     ) u_ctrl (
         .clk(clk60), .rst(rst60),
         .phy_rst(phy_rst),
@@ -192,6 +196,9 @@ module usb_relay_core #(
         .attached(st_attached), .dev_hs(st_dev_hs), .forget(forget), .sus_hs(sus_hs),
         .dbg_state(st_ctrl)
     );
+`ifdef DEBUG_LEDS
+    assign st_lines = {d_rx_dp, d_rx_dm, h_rx_dp, h_rx_dm};
+`endif
 
     // full / low speed
     wire [151:0] fs_cfg;

@@ -17,6 +17,11 @@
 //   [23:12] dx, [11:0] dy, both signed.  The second PC writes it through the wr_* port
 //   and can start any run of steps in it, so several curves can be kept loaded.
 //
+// A step can also end in a report with no movement in it, which is what a mouse sends
+// when its sensor saw motion too small to make a count: a stored step with dx = -2048
+// and dy = 0 (a value no move uses), or a direct step of (0, 0) with imm_empty.  It is
+// handed out as a movement of (0, 0) when the step's time is up.
+//
 // Every step ends exactly on its total: whatever the even spread has not handed out by
 // the end of the step (rounding, or a step too steep to keep up with) goes out in one
 // piece when the step's time is up.
@@ -49,6 +54,7 @@ module curve_render #(
     input  wire [19:0]   imm_dt,        // microseconds
     input  wire [15:0]   imm_dx,        // signed
     input  wire [15:0]   imm_dy,
+    input  wire          imm_empty,     // with (0, 0): a report with no movement at the end
 
     // movement as it falls due.  Never waits: the consumer takes it in the same clock.
     output reg           mv_valid,
@@ -69,6 +75,8 @@ module curve_render #(
     localparam [2:0] S_IDLE = 3'd0, S_FETCH = 3'd1, S_LOAD = 3'd2, S_RUN = 3'd3, S_FLUSH = 3'd4;
     reg [2:0]  st;
     reg        from_mem;
+    reg        empty_step;              // this step ends in a report with no movement
+    wire       rd_empty = rd_q[23:12] == 12'h800 && rd_q[11:0] == 12'd0;
     reg [AW:0] left;
 
     reg [19:0] dt, t;                   // step length and time gone, microseconds
@@ -120,6 +128,7 @@ module curve_render #(
                 dx  <= imm_dx;       dy  <= imm_dy;
                 adx <= mag(imm_dx);  ady <= mag(imm_dy);
                 from_mem <= 1'b0;
+                empty_step <= imm_empty && imm_dx == 16'd0 && imm_dy == 16'd0;
                 t <= 20'd0;  nx <= 16'd0;  ny <= 16'd0;  ex <= 24'd0;  ey <= 24'd0;
                 us_cnt <= {TW{1'b0}};
                 late   <= 1'b0;
@@ -129,10 +138,11 @@ module curve_render #(
         S_FETCH: st <= S_LOAD;              // rd_q is valid in S_LOAD
         S_LOAD: begin
             dt  <= (rd_q[35:24] == 12'd0) ? 20'd1 : {8'd0, rd_q[35:24]};
-            dx  <= {{4{rd_q[23]}}, rd_q[23:12]};
+            dx  <= rd_empty ? 16'd0 : {{4{rd_q[23]}}, rd_q[23:12]};
             dy  <= {{4{rd_q[11]}}, rd_q[11:0]};
-            adx <= mag({{4{rd_q[23]}}, rd_q[23:12]});
+            adx <= rd_empty ? 16'd0 : mag({{4{rd_q[23]}}, rd_q[23:12]});
             ady <= mag({{4{rd_q[11]}}, rd_q[11:0]});
+            empty_step <= rd_empty;
             t <= 20'd0;  nx <= 16'd0;  ny <= 16'd0;  ex <= 24'd0;  ey <= 24'd0;
             // the clock keeps running from the step before, so a curve of many short
             // steps takes exactly the sum of their times
@@ -158,6 +168,10 @@ module curve_render #(
                 mv_valid <= 1'b1;
                 mv_x <= dx[15] ? (~rem_x + 16'd1) : rem_x;
                 mv_y <= dy[15] ? (~rem_y + 16'd1) : rem_y;
+            end else if (empty_step) begin
+                mv_valid <= 1'b1;
+                mv_x <= 16'd0;
+                mv_y <= 16'd0;
             end
             if (from_mem && left != 1) begin
                 left    <= left - 1'b1;

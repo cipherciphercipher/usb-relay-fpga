@@ -1,18 +1,19 @@
 # Adding input on top of the relay: design
 
-Nothing has run on hardware. This page was the plan; the table says how much of it is
-now built. "Tested" means in simulation only.
+This page was the plan; the table says how much of it is now built. "Tested" means in
+simulation. What has run on a board is in section 9 and in docs/HARDWARE-BRINGUP.md: the
+relay itself, and adding movement to a high-speed mouse plugged straight in. Nothing else
+on this page has.
 
 The plan said to hold adding input until the relay had been checked on a real
-Cynthion. It was built before that check, so it sits on relay logic that has itself
-only been simulated.
+Cynthion. It was built before that check; the check came later (December 2026).
 
 | Part | State |
 |---|---|
 | Reading the report layout from the HID descriptor (`rtl/hid_desc.v`) | built, tested |
 | Changing a report as it passes, high speed (`hid_hs_rewrite`) | built, tested: mouse movement, wheel, buttons; keyboard keys |
 | Every count exactly once, also with NAK, damaged reports and lost ACKs | tested |
-| Idle device: the relay answers the poll itself (`hid_idle`) | built, tested: mouse and keyboard, lost ACK of a made report |
+| Idle device: the relay answers the poll itself (`hid_hold`) | built, tested: mouse and keyboard, lost ACK of a made report |
 | Choosing the device and endpoint behind a hub (`km.use_mouse`, `km.use_kbd`) | built, tested with two high-speed mice behind a high-speed hub, switching back and forth. The relay keeps the last report, its length and the DATA0/DATA1 position of all 8 endpoints it knows, so a device chosen while it sits still is answered for at once. The report layout is kept for each endpoint-table entry, and the relay uses the one belonging to the chosen mouse or keyboard, so two mice with different layouts, and a keyboard with separate boot and NKRO interfaces, are handled; a new layout is taken only between reports, and an entry whose descriptor the PC never read uses the boot layout. Right after the chosen device is switched, one report can pass before the new layout is used. |
 | A limit on the counts added to one report (`max_step`, set from app0) | built, tested |
 | Telling the PC what passed and what was added (`rtl/app_stream.v`, [APPS.md](APPS.md)) | built, tested in simulation. Part of the board build with `--ctrl --stream`: 90 % of the FPGA, 60 MHz met on 4 of the 5 seeds tried, see APPS.md |
@@ -317,6 +318,101 @@ mode means reflashing the FPGA: each mode is its own FPGA configuration.
     (1A86:55D3), which is WCH's. Fine on your own desk, not something to hand out.
 
 This part comes last, after the relay and the native API work.
+
+## 9. Looking like the mouse: what was measured on a board
+
+Sections 3 and 7 say where a made report goes. Whether it can be told from the mouse's
+own depends on when it goes and what it carries, and that was measured on a Cynthion with
+a mouse that can be set from 500 to 8000 Hz (wire recordings: the report stream,
+docs/APPS.md; the tools are in `apps/pollrate/`).
+
+**What a real mouse does.** At every setting the mouse is polled in every microframe and
+answers on a beat of its own:
+
+| Setting | Beat | While moving | Step per report | Reports with no movement |
+|---|---|---|---|---|
+| 8000 Hz | 125 us | uneven gaps when slow, most often an even number of beats | 1 to 3 counts | yes: 8% overall, a third of all reports in slow pulls |
+| 4000 Hz | 250 us | 95% one beat apart | about 2 | none |
+| 2000 Hz | 500 us | every beat | about 4 | none |
+| 1000 Hz | 1 ms | every beat | about 7 | none |
+| 500 Hz | 2 ms | every beat, plus an extra report 125 to 375 us after about 3% of them | about 14 | almost none |
+
+A second mouse through its 1000 Hz receiver: exactly 1 ms apart (99.7%), none without
+movement. So the rhythm belongs to the mouse as it is connected and set, not to "a mouse".
+
+**What gave added input away on an idle mouse, and what was changed.**
+
+1. *Lumps.* A plain move every millisecond from the second PC came out as one report a
+   millisecond. Timed steps (`km.step`, docs/KM-COMMANDS.md) and stored curves put each
+   count where it is wanted, on the FPGA's clock.
+2. *No reports without movement.* An 8000 Hz mouse sends them; the relay made none.
+   `km.move(0,0)`, a timed step of (0, 0) and a stored step with the fifth argument make
+   one (`add_empty` from `hid_add_state` to `hid_hold`). It replaces a NAK only, never
+   goes in front of a report of the mouse's own, and is not made behind a hub.
+3. *Off the mouse's beat.* A mouse set below 8000 Hz NAKs the polls between its beats,
+   and the relay answered whichever poll came first. `hid_hold` now counts microframes
+   (SOF packets) since the PC last took a report of the mouse's own and sorts each such
+   gap by its lowest set bit; every 64 reports the smallest step that 8 or more of them
+   had becomes the beat (1, 2, 4, 8 or 16 microframes). A report is made in place of a NAK
+   only on that beat. Gaps of 48 microframes or more (a pause) are left out. A mouse that
+   reports in every microframe, or at uneven times, has odd gaps and keeps a beat of 1.
+   Simulated for all five beats and a change of rate (`sim/test_hid_hold.py`). On the
+   board it has run with a mouse at 8000 Hz, where the beat is 1, and with a 1000 Hz
+   mouse: of 48,083 gaps between reports while movement was being added, 48,082 were a
+   whole number of milliseconds.
+4. *Plain moves running together.* A plain move was added to one running total, so two
+   that arrived inside one of the mouse's report intervals went out as one report with
+   their sum, and a program sending a move a millisecond to a 1000 Hz mouse had about
+   6% of its moves merged that way (3,000 moves came out as 2,819 reports).
+   `hid_add_state` now keeps up to four whole moves apart, each as large as +-2047, and
+   gives each report the oldest one only. A fifth that arrives while four wait, or a
+   larger one, joins the total as before; none is dropped. The same 3,000 moves now
+   come out as 3,000 reports, each as sent and in order (`sim/test_add_queue.py`).
+
+**The first report after loading.** A made report is the mouse's last report with the
+movement replaced, so the relay can make none until the mouse has sent one. A mouse that
+has not been touched since the FPGA was loaded gets nothing added until it moves once.
+
+**A stroke played back.** One real stroke at 8000 Hz (1,473 reports, 499 of them without
+movement, 1,565 ms) was stored as a curve and played with the mouse lying still: all
+1,473 reports came out with the same content, 1,472 in the same microframe as in the
+original and one a microframe late. Every made report had the mouse's movement-report
+format; the mouse's own status reports on the same endpoint passed through untouched.
+
+**A sender on the second PC.** The relay can hand the PC a sequence of reports that matches
+a real one; whether added input looks like a hand then depends on what the second PC asks
+for. A sender that spaces counts evenly does not: at 8000 Hz a hand's counts come at
+uneven times, with a preference for an even number of beats between them that depends on
+the mouse and on the speed. One was tried that draws the gap to the next report from the
+mouse's own recorded gaps at that speed (the speed measured the same way in both: counts
+over the last 40 ms), sends timed steps 5 ms ahead and keeps the total on its target.
+Three seconds of it on the idle mouse, against 15 seconds of slow pulls by hand, compared
+by how the gaps between moving reports are spread (0 the same, 1 nothing in common) in
+each band of speed:
+
+| Speed, counts/s | Sender against hand | Hand, first half against second |
+|---|---|---|
+| 700 to 850 | 0.09 | 0.16 |
+| 850 to 1000 | 0.14 | 0.14 |
+| 1200 to 1450 | 0.08 | 0.11 |
+| 1450 to 1800 | 0.06 | 0.10 |
+| 1800 to 2300 | 0.20 | 0.17 |
+
+Reports with no movement per moving report: 0.53 to 0.62 against the hand's 0.48 to 0.60.
+Reports of two or more counts: 0 to 2.8% against 0.2 to 0.4%. That is one mouse, one
+recording and one measure; it says the gaps are spread alike, not that nothing else
+differs.
+
+Spacing alone was not enough. Over twenty runs the sender's speed was too even across
+tenths of a second: of the variation in its speed between 1 and 50 Hz, a third lay at 6 to
+14 Hz, against 0.6 to 0.67 for the hand, whose speed swells and sags several times a
+second. Letting the target speed do the same, by an amount fitted to the recorded pulls,
+brought it to 0.62. One difference was still measurable afterwards: three to five times
+the hand's share of speed variation at 30 to 50 Hz. Making the counts arrive as evenly as
+the hand's (the hand's are about twice as even over 5 ms) did not change it.
+
+**Not measured.** Adding to a full- or low-speed mouse on a board, a mouse behind a hub,
+adding to a mouse set below 8000 Hz, and any mouse other than the two above.
 
 ## Open questions
 

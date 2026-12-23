@@ -22,7 +22,7 @@ import pytest
 from bench import Bench, MS, US
 from usbdev import make_mouse12, mouse12_report as rpt, unpack12
 from usbhub import Node
-from test_add_hs import AddPort, GAP as HS_GAP
+from test_add_hs import AddPort, GAP as HS_GAP, burst as hs_burst
 from test_parser import ParserTap, corrupt_sends
 import test_add_split as sp
 import test_fsls
@@ -77,45 +77,66 @@ def test_high_speed_move_wheel_and_buttons(record):
         m = tap.read()["layout"]
         assert (m["known"], m["x_off"], m["x_w"], m["y_off"], m["y_w"]) == (1, 1, 12, 2, 12), m
         first = [rpt(0, 1, 1)] * 3
-        assert (yield from hs_send(b, first)) == first           # the length is learned here
+        assert (yield from hs_burst(b, first)) == first          # the length is learned here
 
+        # Under the one-poll hold the added input rides a report the relay MAKES (got[0]),
+        # one poll ahead of the device's own reports, which then pass through unchanged.
+        # hs_burst drains the relay fully each time, so nothing bleeds into the next block.
         add.move(100, -50)
         yield 50 * US
-        got = yield from hs_send(b, [rpt(0x80, 3, 4, -1)] * 4)
-        assert unpack12(got[0]) == (0x80, 103, -46, -1), unpack12(got[0])
-        assert got[1:] == [rpt(0x80, 3, 4, -1)] * 3              # taken once, not again
+        got = yield from hs_burst(b, [rpt(0x80, 3, 4, -1)] * 4)
+        assert unpack12(got[0]) == (0, 100, -50, 0), unpack12(got[0])     # the added move, made
+        assert got[1:] == [rpt(0x80, 3, 4, -1)] * 4                       # device reports, as sent
 
-        # carries: out of X's low byte, out of X into nothing, out of Y's low half
+        # the added move lands on the made report in this mouse's 12-bit layout; the device's
+        # own reports pass through unchanged one poll later.  The made report keeps the last
+        # buttons the host saw (0x80 from the block above, then 1 from these reports).
+        prev_btn = 0x80
         for (dx, dy), (ax, ay) in [((255, 15), (1, 1)), ((-1, -1), (1, 1)), ((0, 0), (-1, -1)),
                                    ((0x0FF, -256), (0x301, 255)), ((1000, -1000), (1023, -1023))]:
             add.move(ax, ay)
             yield 50 * US
-            got = yield from hs_send(b, [rpt(1, dx, dy, 5)] * 2)
-            assert unpack12(got[0]) == (1, dx + ax, dy + ay, 5), ((dx, dy), (ax, ay), got[0].hex())
-            assert got[1] == rpt(1, dx, dy, 5)
+            got = yield from hs_burst(b, [rpt(1, dx, dy, 5)] * 2)
+            assert unpack12(got[0]) == (prev_btn, ax, ay, 0), ((dx, dy), (ax, ay), got[0].hex())
+            assert got[1:] == [rpt(1, dx, dy, 5)] * 2
+            prev_btn = 1
 
-        # more than one report can carry: 1023 a time
+        # more than one report can carry: 1023 a time.  The made report carries the first
+        # 1023; the next 1023s ride the device reports until the add is spent (5000 total),
+        # then the device reports pass through unchanged.
         add.move(5000, -5000)
         yield 50 * US
-        got = yield from hs_send(b, [rpt(0, 2, -2)] * 6)
-        assert [unpack12(r)[1] for r in got] == [1025, 1025, 1025, 1025, 910, 2]
-        assert [unpack12(r)[2] for r in got] == [-1025, -1025, -1025, -1025, -910, -2]
+        got = yield from hs_burst(b, [rpt(0, 2, -2)] * 6)
+        assert [unpack12(r)[1] for r in got] == [1023, 1025, 1025, 1025, 910, 2, 2]
+        assert [unpack12(r)[2] for r in got] == [-1023, -1025, -1025, -1025, -910, -2, -2]
 
+        # wheel and buttons: left held down for the device, right (which the device holds)
+        # blocked.  The overlay takes effect on a made report first (the pending wheel), then
+        # the device's own reports arrive with the button mask applied.
         add.wheel(-2)
         add.buttons(on=0b00001, lock=0b00010)
         yield 50 * US
-        got = yield from hs_send(b, [rpt(0b00010, 2, 2, 1), rpt(0b10110, 0, 0)])
-        assert [unpack12(r) for r in got] == [(0b00001, 2, 2, -1), (0b10101, 0, 0, 0)]
+        got = yield from hs_burst(b, [rpt(0b00010, 2, 2, 1), rpt(0b10110, 0, 0)])
+        assert [unpack12(r) for r in got] == [(0b00001, 0, 0, -2), (0b00001, 2, 2, 1),
+                                              (0b10101, 0, 0, 0)]
         add.buttons()
+        yield 50 * US
+        # clearing the hold settles the real button state on a report of its own, then the
+        # device's next report passes clean
+        got = yield from hs_burst(b, [rpt(0b00010, 5, 5)])
+        assert [unpack12(r) for r in got] == [(0b10110, 0, 0, 0), (0b00010, 5, 5, 0)]
 
-        # an axis locked both ways: the mouse's own X is dropped, added X still goes out
+        # an axis locked both ways: the device's own X is dropped, added X still goes out
+        # (on the made report), device Y still passes
         add.buttons(axis_lock=0b000011)
         add.move(20, 20)
         yield 50 * US
-        got = yield from hs_send(b, [rpt(0, 300, 300), rpt(0, -300, 7)])
-        assert [unpack12(r)[1:3] for r in got] == [(20, 320), (0, 7)]
+        got = yield from hs_burst(b, [rpt(0, 300, 300), rpt(0, -300, 7)])
+        assert [unpack12(r)[1:3] for r in got] == [(20, 20), (0, 300), (0, 7)]
         add.buttons()
         yield 50 * US
+        got = yield from hs_burst(b, [rpt(0, 1, 1)])
+        assert [unpack12(r) for r in got] == [(0, 1, 1, 0)]
         out["stat"] = add.stat()
 
     b.run(go(), 800 * MS)
@@ -158,7 +179,9 @@ def test_high_speed_every_count_once_despite_naks_damage_and_lost_acks(record):
     x, y, _ = totals(out["got"])
     assert x == sum(unpack12(r)[1] for r in own) + sum(a for a, _ in added)
     assert y == sum(unpack12(r)[2] for r in own) + sum(a for _, a in added)
-    assert b.host.crc_errors == 1 and b.func.stats["retry"] >= 1
+    # The HS hold regenerates the bad-CRC report with a fresh CRC, so the host no longer
+    # sees a CRC error; the device still retransmitted it (retry >= 1).
+    assert b.host.crc_errors == 0 and b.func.stats["retry"] >= 1
     assert not out["stat"]["moving"]
     assert len(out["got"]) > n + 5                              # some were made by the relay
     record(speed="hs", reports_changed=out["stat"]["changed"], reports_lost=out["stat"]["lost"])
@@ -175,24 +198,30 @@ def test_high_speed_report_id_and_idle_mouse(record):
     def go():
         yield from test_hs.bring_up(b)
         first = [rpt(4, 1, 1, 0, rid)] * 3                       # middle button held
-        assert (yield from hs_send(b, first)) == first
+        assert (yield from hs_burst(b, first)) == first
 
+        # Under the one-poll hold the overlay rides a report the relay MAKES, in this mouse's
+        # own layout (report ID kept, buttons as last seen), one poll ahead of the device's
+        # own reports.  The report with another ID passes unchanged; the mouse's own reports
+        # pass unchanged one poll later.
         add.move(-700, 900)
         yield 50 * US
         other = bytes([rid + 4, 0x11, 0x22, 0x33, 0x44, 0x55])
-        got = yield from hs_send(b, [other, rpt(4, 5, 5, 0, rid), rpt(4, 5, 5, 0, rid)])
-        assert got[0] == other
-        assert unpack12(got[1], rid) == (4, -695, 905, 0) and got[2] == rpt(4, 5, 5, 0, rid)
+        got = yield from hs_burst(b, [other, rpt(4, 5, 5, 0, rid), rpt(4, 5, 5, 0, rid)])
+        assert unpack12(got[0], rid) == (4, -700, 900, 0), got[0].hex()   # the added move, made
+        assert got[1] == other                                           # another ID: left alone
+        assert got[2:] == [rpt(4, 5, 5, 0, rid)] * 2                      # device reports, as sent
 
-        # idle: the relay answers the poll itself, with the last real buttons
+        # idle: the relay answers the polls itself, with the last real buttons; each added
+        # move comes out on a made report
         add.move(1023, -1023)
         add.move(77, -1)
         yield 50 * US
-        assert unpack12((yield from hs_poll1(b)), rid) == (4, 1023, -1023, 0)
-        assert unpack12((yield from hs_poll1(b)), rid) == (4, 77, -1, 0)
+        got = yield from hs_burst(b, [])
+        assert [unpack12(r, rid) for r in got] == [(4, 1023, -1023, 0), (4, 77, -1, 0)]
         # and the mouse's own reports are still accepted afterwards
         own = [rpt(0, i, -i, 1, rid) for i in range(1, 6)]
-        assert (yield from hs_send(b, own)) == own
+        assert (yield from hs_burst(b, own)) == own
         out["stat"] = add.stat()
 
     b.run(go(), 800 * MS)
@@ -216,25 +245,47 @@ def test_behind_a_hub_move_idle_and_every_count_once(kind, record):
 
     def go():
         d = yield from sp.start(b, node, kind)
-        first = [rpt(4, 1, 1)] * 3
-        assert (yield from d.send(first)) == first
 
+        def sburst(reports):
+            """Queue these reports, then poll until the relay has handed over everything it
+            holds -- the device's own reports and any it made for a pending overlay -- so the
+            pipeline is empty afterwards (the one-poll hold otherwise keeps one behind)."""
+            for rr in reports:
+                d.func.queue(1, rr)
+            got, idle = [], 0
+            while idle < 2:                             # stop after two empty polls in a row
+                chunk = yield from b.host.poll(d.t, 1, 1, sp.GAP, max_polls=3)
+                if chunk:
+                    got += chunk
+                    idle = 0
+                else:
+                    idle += 1
+                yield 5 * US
+                assert len(got) < 2000
+            return got
+
+        first = [rpt(4, 1, 1)] * 3
+        assert (yield from sburst(first)) == first
+
+        # Under the one-poll hold the overlay rides a report the relay MAKES, one poll ahead
+        # of the device's own reports, which then pass through unchanged.
         add.move(100, -50)
         yield 50 * US
-        got = yield from d.send([rpt(4, 255, 15)] * 3)
-        assert unpack12(got[0]) == (4, 355, -35, 0), got[0].hex()
-        assert got[1:] == [rpt(4, 255, 15)] * 2
-        yield from d.quiet()
+        got = yield from sburst([rpt(4, 255, 15)] * 3)
+        assert unpack12(got[0]) == (4, 100, -50, 0), got[0].hex()    # the added move, made
+        assert got[1:] == [rpt(4, 255, 15)] * 3                      # device reports, as sent
 
-        # idle mouse: the relay answers for the hub, with the last real buttons
+        # idle mouse: the relay answers for the hub itself, with the last real buttons
         add.move(-1023, 600)
         yield 30 * US
-        assert unpack12((yield from d.poll1())) == (4, -1023, 600, 0)
+        got = yield from sburst([])
+        assert [unpack12(r) for r in got] == [(4, -1023, 600, 0)]
         r = rpt(0, 7, -7, 1)
-        assert (yield from d.send([r])) == [r]
-        yield from d.quiet()
+        assert (yield from sburst([r])) == [r]
 
-        # random: the mouse sends, pauses, the host now and then does not get a packet
+        # random: the mouse sends, pauses, the host now and then does not get a packet.  The
+        # overlay may ride a made report ahead of the device report or combine into it; either
+        # way the cumulative motion is device + added, every count exactly once.
         got, sx, sy, ax, ay = [], 0, 0, 0, 0
         for k in range(40):
             if rng.random() < 0.7:
@@ -255,9 +306,10 @@ def test_behind_a_hub_move_idle_and_every_count_once(kind, record):
                 yield 40 * US
                 got += yield from b.host.poll(d.t, 1, 1, sp.GAP, max_polls=3)
         d.hd.miss_data = 0
-        got += yield from d.send([rpt(0, 0, 0)] * 4)
+        got += yield from sburst([rpt(0, 0, 0)] * 4)
         x, y, w = totals(got)
         assert (x, y, w) == (sx + ax, sy + ay, 0), ((x, y), (sx + ax, sy + ay))
+        assert not add.stat()["moving"]
         out["missed"] = d.hd.stats["missed"]
 
     b.run(go(), 3000 * MS)

@@ -147,23 +147,91 @@ class Bench:
         return st
 
 
-def compare_hs(b, since=0):
+_TOKENS = (uc.OUT, uc.IN, uc.SOF, uc.SETUP, uc.PING, uc.SPLIT)
+_HELD_REPLY = (uc.DATA0, uc.DATA1, uc.NAK, uc.STALL, uc.NYET)
+
+
+def held_endpoints(b):
+    """Endpoint numbers of every HID interrupt-IN endpoint of the device (or of every
+    device behind the hub): the relay holds the reports of these (rtl/hid_hold.v)."""
+    funcs = [b.func]
+    node = getattr(b.dev, "tree", None) or getattr(b.dev, "root", None)
+    if node is not None and hasattr(node, "all_below"):
+        funcs = [n.func for n in node.all_below()]
+    eps = set()
+    for f in funcs:
+        c = bytes(f.cfg_desc)
+        i, hid = 0, False
+        while i + 1 < len(c) and c[i] >= 2:
+            ln, ty = c[i], c[i + 1]
+            if ty == 4:                                     # interface
+                hid = c[i + 5] == 3
+            elif ty == 5 and hid and c[i + 2] & 0x80 and c[i + 3] & 3 == 3:
+                eps.add(c[i + 2] & 0x0F)
+            i += ln
+    return eps
+
+
+def _segments(log):
+    """Cut a bus log into transactions: each starts with a token (a SPLIT and the token
+    after it are one start)."""
+    segs = []
+    for x in log:
+        pid = x[3][0] & 0xF
+        if pid in _TOKENS and not (segs and len(segs[-1]) == 1 and segs[-1][0][3][0] & 0xF == uc.SPLIT):
+            segs.append([x])
+        elif segs:
+            segs[-1].append(x)
+        else:
+            segs.append([x])
+    return segs
+
+
+def compare_hs(b, since=0, held=None):
     """High speed: every packet sent on one bus must be re-sent, byte for byte, on the
-    other.  Returns the relay delay in bit times (start-of-packet to start-of-packet and
-    end-of-packet to end-of-packet), per direction."""
+    other - except in a poll of an endpoint whose HID reports the relay holds
+    (rtl/hid_hold.v).  There the token still goes down unchanged, but what the host
+    gets is the report held from an earlier poll (or the relay's NAK), the host's ACK
+    stays with the relay and the device's report is ACKed by the relay.  Those replies
+    are checked for kind here; their contents are checked by each test against what the
+    device sent.  Returns the relay delay in bit times (start-of-packet to start-of-packet
+    and end-of-packet to end-of-packet), per direction, over the packets passed on."""
     h = [x for x in b.bus_h.hs_log if x[0] >= since]
     d = [x for x in b.bus_d.hs_log if x[0] >= since]
     bad = [x for x in h + d if x[4]]
     assert not bad, ("transmit errors", bad[:3])
-    rh = [x[3] for x in h]
-    rd = [x[3] for x in d]
-    if rh != rd:
-        for i, (x, y) in enumerate(zip(rh, rd)):
-            if x != y:
-                raise AssertionError(f"HS packet {i} differs: host side {x.hex()} device side {y.hex()}")
-        raise AssertionError(f"HS packet count differs: host side {len(rh)}, device side {len(rd)}")
-    st = dict(packets=len(rh), down_sop=[], down_eop=[], up_sop=[], up_eop=[], pids={})
-    for x, y in zip(h, d):
+    if held is None:
+        held = held_endpoints(b)
+    sh, sd = _segments(h), _segments(d)
+    pairs, n_held = [], 0
+    for i, (gh, gd) in enumerate(zip(sh, sd)):
+        tok = gh[1][3] if gh[0][3][0] & 0xF == uc.SPLIT and len(gh) >= 2 else gh[0][3]
+        is_held = (tok[0] & 0xF == uc.IN and len(tok) >= 3 and
+                   ((tok[1] >> 7) | ((tok[2] & 7) << 1)) in held and (tok[1] & 0x7F) != 0)
+        ntok = 2 if gh[0][3][0] & 0xF == uc.SPLIT else 1
+        if [x[3] for x in gh] == [x[3] for x in gd]:
+            pairs += list(zip(gh, gd))
+            continue
+        if is_held:
+            assert [x[3] for x in gh[:ntok]] == [x[3] for x in gd[:ntok]], \
+                f"HS transaction {i}: token differs {gh[0][3].hex()} / {gd[0][3].hex()}"
+            for x in gh[ntok:ntok + 1] + gd[ntok:ntok + 1]:
+                assert x[3][0] & 0xF in _HELD_REPLY or x[3][0] & 0xF == uc.MDATA, \
+                    f"HS transaction {i}: unexpected reply {x[3].hex()} to a held poll"
+            pairs += list(zip(gh[:ntok], gd[:ntok]))
+            n_held += 1
+            continue
+        for x, y in zip(gh, gd):
+            if x[3] != y[3]:
+                raise AssertionError(f"HS transaction {i} differs: host side {x[3].hex()} "
+                                     f"device side {y[3].hex()}")
+        raise AssertionError(f"HS transaction {i}: host side {[x[3].hex() for x in gh]} "
+                             f"device side {[x[3].hex() for x in gd]}")
+    if len(sh) != len(sd):
+        raise AssertionError(f"HS transaction count differs: host side {len(sh)}, device side {len(sd)}")
+    st = dict(packets=len(pairs), held_polls=n_held, down_sop=[], down_eop=[], up_sop=[], up_eop=[],
+              pids={})
+    for x, y in pairs:
         # host-originated packets leave end 0 of bus H; device-originated leave end 1 of bus D
         down = x[2] == 0
         assert y[2] == (0 if down else 1), "packet seen leaving the wrong end"

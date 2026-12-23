@@ -15,6 +15,7 @@ module tb_curve (
     input  wire [19:0] imm_dt,
     input  wire [15:0] imm_dx,
     input  wire [15:0] imm_dy,
+    input  wire        imm_empty,
     output wire        mv_valid,
     output wire [15:0] mv_x,
     output wire [15:0] mv_y,
@@ -25,7 +26,7 @@ module tb_curve (
         .clk(clk), .rst(rst), .wr_en(wr_en), .wr_addr(wr_addr), .wr_data(wr_data),
         .play_go(play_go), .play_addr(play_addr), .play_cnt(play_cnt), .stop(stop),
         .imm_valid(imm_valid), .imm_ready(imm_ready), .imm_dt(imm_dt), .imm_dx(imm_dx),
-        .imm_dy(imm_dy), .mv_valid(mv_valid), .mv_x(mv_x), .mv_y(mv_y), .busy(busy), .pos(pos)
+        .imm_dy(imm_dy), .imm_empty(imm_empty), .mv_valid(mv_valid), .mv_x(mv_x), .mv_y(mv_y), .busy(busy), .pos(pos)
     );
 endmodule
 `default_nettype wire

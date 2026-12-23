@@ -12,7 +12,7 @@ from unit_sim import Unit
 
 T_US = 4
 ST = ("rst", "wr_en", "wr_addr", "wr_data", "play_go", "play_addr", "play_cnt", "stop",
-      "imm_valid", "imm_dt", "imm_dx", "imm_dy")
+      "imm_valid", "imm_dt", "imm_dx", "imm_dy", "imm_empty")
 OUT = ("imm_ready", "mv_valid", "mv_x", "mv_y", "busy", "pos")
 
 
@@ -150,3 +150,26 @@ def test_busy_renderer_does_not_take_a_second_step():
         if not c.u.get("busy"):
             break
     assert sum(got) == 10
+
+
+def test_a_step_can_end_in_a_report_with_no_movement():
+    """A direct step of (0, 0) with imm_empty, and a stored step marked for it, hand out one
+    movement of (0, 0) when their time is up.  Without the mark a step of (0, 0) only waits,
+    and the mark does nothing to a step that moves."""
+    c = Curve()
+    out, n = c.run(dict(imm_valid=1, imm_dt=400, imm_dx=0, imm_dy=0, imm_empty=1))
+    assert [(x, y) for _, x, y in out] == [(0, 0)]
+    assert abs(out[0][0] - 400 * T_US) <= 12
+    out, n = c.imm(400, 0, 0)
+    assert out == [] and n >= 400 * T_US
+    out, n = c.run(dict(imm_valid=1, imm_dt=200, imm_dx=3, imm_dy=0, imm_empty=1))
+    assert [(x, y) for _, x, y in out] == [(1, 0)] * 3
+
+    c.write(0, 300, 2, 0)               # a move,
+    c.write(1, 375, -2048, 0)           # a step that ends in a report with no movement,
+    c.write(2, 500, 0, 0)               # a wait,
+    c.write(3, 300, 0, -1)              # and a move
+    out, n = c.run(dict(play_go=1, play_addr=0, play_cnt=4))
+    assert [(x, y) for _, x, y in out] == [(1, 0), (1, 0), (0, 0), (0, -1)]
+    assert abs(out[2][0] - (300 + 375) * T_US) <= 16
+    assert abs(out[3][0] - (300 + 375 + 500 + 300) * T_US) <= 16

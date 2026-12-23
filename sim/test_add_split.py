@@ -112,36 +112,67 @@ def test_move_wheel_and_buttons(kind, record):
 
     def go():
         d = yield from start(b, node, kind)
-        first = [mouse_report(0, 1, 1)] * 3
-        assert (yield from d.send(first)) == first               # the length is learned here
 
+        def burst(reports, ep=1):
+            """The device sends these reports; poll until the relay has handed over
+            everything it holds -- the device's own reports AND any the relay made for a
+            pending overlay -- so the pipeline is empty afterwards (the one-poll hold
+            otherwise keeps one report behind).  Returns the lot."""
+            for r in reports:
+                node.func.queue(ep, r)
+            got, idle = [], 0
+            while idle < 2:                             # stop after two empty polls in a row
+                chunk = yield from b.host.poll(d.t, ep, 1, GAP, max_polls=3)
+                if chunk:                               # poll returns [] on a NAK, never raises
+                    got += chunk
+                    idle = 0
+                else:
+                    idle += 1
+                assert len(got) < 2000
+            return got
+
+        first = [mouse_report(0, 1, 1)] * 3
+        assert (yield from burst(first)) == first               # the length is learned here
+
+        # Under the one-poll hold the added input rides a report the relay MAKES (the head
+        # of each list below), one poll ahead of the device's own reports, which then pass
+        # through unchanged.  burst() drains the relay fully each time, so every report is
+        # accounted for and cumulative motion stays == added + sent.
         add.move(100, -50)
         yield 50 * US
-        got = yield from d.send([mouse_report(0, 3, 4)] * 5)
-        assert unpack(got[0]) == (0, 103, -46, 0), unpack(got[0])
-        assert got[1:] == [mouse_report(0, 3, 4)] * 4            # taken once, not again
+        got = yield from burst([mouse_report(0, 3, 4)] * 5)
+        assert unpack(got[0]) == (0, 100, -50, 0), unpack(got[0])     # the added move, made
+        assert got[1:] == [mouse_report(0, 3, 4)] * 5                 # device reports, as sent
+        assert totals(got) == (100 + 5 * 3, -50 + 5 * 4, 0)          # nothing lost or doubled
 
         add.wheel(-2)
         yield 50 * US
-        got = yield from d.send([mouse_report(0b10, 0, 0, 1)] * 2)
-        assert [unpack(g) for g in got] == [(0b10, 0, 0, -1), (0b10, 0, 0, 1)]
+        got = yield from burst([mouse_report(0b10, 0, 0, 1)] * 2)
+        assert unpack(got[0]) == (0, 0, 0, -2)                        # the added wheel, made
+        assert got[1:] == [mouse_report(0b10, 0, 0, 1)] * 2          # device wheel reports, as sent
+        assert totals(got) == (0, 0, -2 + 2 * 1)
 
+        # left forced on, right (0b10) forced off: the overlay takes effect on a made report
+        # first (left on, no motion), then the device's own reports with the same mask applied
         add.buttons(on=0b00001, off=0b00010)
         yield 50 * US
-        got = yield from d.send([mouse_report(0b00110, 1, 1)] * 2)
-        assert [unpack(g)[0] for g in got] == [0b00101] * 2
+        got = yield from burst([mouse_report(0b00110, 1, 1)] * 2)
+        assert [unpack(g)[0] for g in got] == [0b00001, 0b00101, 0b00101]
+        assert [unpack(g)[1:3] for g in got] == [(0, 0), (1, 1), (1, 1)]   # motion passes through
         add.buttons()
         yield 50 * US
-        # the release goes out in a report of the relay's own if the mouse has none
-        assert unpack((yield from d.poll1()))[0] == 0b00110
+        # clearing the hold settles the real button state (0b110) on a report of its own
+        assert [unpack(g) for g in (yield from burst([]))] == [(0b00110, 0, 0, 0)]
 
-        # more than one report can carry
+        # more than one report can carry: the added 40000 is spread 16383 at a time across
+        # the made report and the device reports, the rest pass through unchanged
         add.move(20000, 0)
         add.move(20000, 0)
         yield 50 * US
-        got = yield from d.send([mouse_report(0b00110, 0, 0)] * 3)
-        assert [unpack(g)[1] for g in got] == [16383, 16383, 7234]
-        yield from d.send([mouse_report(0b00110, 0, 0)])         # the host moves on: all settled
+        got = yield from burst([mouse_report(0b00110, 0, 0)] * 3)
+        assert [unpack(g)[1] for g in got] == [16383, 16383, 7234, 0]
+        assert sum(unpack(g)[1] for g in got) == 40000               # nothing lost or doubled
+        assert all(unpack(g)[0] == 0b00110 for g in got)            # device buttons kept
 
     b.run(go(), 900 * MS)
     assert node.func.stats["retry"] == 0
@@ -204,6 +235,8 @@ def test_idle_mouse_relay_answers_for_the_hub(kind, record):
         assert (yield from d.send(first)) == first
         yield from d.quiet()
 
+        # an idle mouse: the added input comes out in reports the relay makes, the buttons
+        # left as the mouse last had them (0b00100, middle held)
         add.move(50, -30)
         yield 30 * US
         assert unpack((yield from d.poll1())) == (0b00100, 50, -30, 0)   # buttons as last seen
@@ -236,7 +269,10 @@ def test_idle_mouse_relay_answers_for_the_hub(kind, record):
         assert unpack((yield from d.poll1())) == (0, 0, 0, 0)
         yield from d.quiet()
 
-        # the mouse wakes up in the middle of added movement
+        # the mouse wakes up in the middle of added movement.  Under the one-poll hold the
+        # relay keeps the last report behind; flush it with a trailing zero report (which
+        # itself stays held and adds nothing), so the cumulative motion that reaches the host
+        # is exactly every count the mouse sent plus every count that was added.
         mine = [mouse_report(0, i, i) for i in range(1, 9)]
         total = [0, 0]
         got = []
@@ -253,9 +289,9 @@ def test_idle_mouse_relay_answers_for_the_hub(kind, record):
         for i in (1, 4, 7):
             d.func.queue(1, mine[i])
         got += yield from d.drain()
+        got += yield from d.send([mouse_report(0, 0, 0)])
         x, y, _ = totals(got)
         assert (x, y) == (sum(range(1, 9)) + total[0], sum(range(1, 9)) + total[1])
-        yield from d.quiet()
 
     b.run(go(), 2000 * MS)
     assert node.func.stats["retry"] == 0                # the mouse never sent a report twice
@@ -305,6 +341,24 @@ def test_low_speed_keyboard_key_press_and_release(record):
 
     def go():
         d = yield from start(b, node, "ls")
+
+        def burst(reports, ep=1):
+            """Poll until the relay has handed over everything it holds -- the device's own
+            reports and any the relay made for a pending overlay -- so the pipeline is empty
+            afterwards (the one-poll hold otherwise keeps one report behind)."""
+            for r in reports:
+                node.func.queue(ep, r)
+            got, idle = [], 0
+            while idle < 2:
+                chunk = yield from b.host.poll(d.t, ep, 1, GAP, max_polls=3)
+                if chunk:
+                    got += chunk
+                    idle = 0
+                else:
+                    idle += 1
+                assert len(got) < 2000
+            return got
+
         held = bytes([0x02, 0, 0x09, 0, 0, 0, 0, 0])             # shift + F on the keyboard
         assert (yield from d.send([held] * 2)) == [held] * 2
         add.key(1, 0x1A)                                         # W down
@@ -321,10 +375,20 @@ def test_low_speed_keyboard_key_press_and_release(record):
         # the keyboard's own next report, after three made ones
         nxt = bytes([0, 0, 0x04, 0, 0, 0, 0, 0])
         assert (yield from d.send([nxt])) == [nxt]
-        add.key(1, 0x04)                                         # A added to a report that passes
+
+        # A (0x04) added while the keyboard already holds A (from nxt) and then sends a fresh
+        # report (0x05).  Under the one-poll hold the added key rides a report the relay makes
+        # first -- the keyboard's held key plus the added one -- then the keyboard's own next
+        # report passes one poll late with the key added.  burst() drains both.
+        add.key(1, 0x04)
         yield 30 * US
-        r = bytes([0, 0, 0x05, 0, 0, 0, 0, 0])
-        assert (yield from d.send([r])) == [bytes([0, 0, 0x05, 0x04, 0, 0, 0, 0])]
+        got = yield from burst([bytes([0, 0, 0x05, 0, 0, 0, 0, 0])])
+        assert got == [bytes([0, 0, 0x04, 0x04, 0, 0, 0, 0]),
+                       bytes([0, 0, 0x05, 0x04, 0, 0, 0, 0])], [g.hex() for g in got]
+        # layout stays intact: every report is a whole 8-byte boot report, nothing bled into
+        # the modifier or reserved byte, the keyboard's own key (0x05) kept and only 0x04 added
+        assert all(len(g) == 8 and g[0] == 0 and g[1] == 0 for g in got), [g.hex() for g in got]
+        assert got[-1][2] == 0x05 and got[-1][3] == 0x04
 
     b.run(go(), 1500 * MS)
     assert b.host.crc_errors == 0 and node.func.stats["retry"] == 0

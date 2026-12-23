@@ -4,8 +4,9 @@ The command decoder (`rtl/km_cmd.v`) understands the MAKCU text commands, the MA
 baud frame and the Medius binary frames on one byte stream. This page lists what each
 command does here.
 
-Status: tested in simulation only (`sim/test_km.py`, `sim/test_ctrl_link.py`). Nothing
-on this page has been run on a board.
+Status: tested in simulation (`sim/test_km.py`, `sim/test_ctrl_link.py`). On a board,
+over the USB command port (docs/HARDWARE-BRINGUP.md), these have run: `km.version`,
+`km.move`, `km.step`, `km.curve`, `km.play`, `km.echo`, `km.buttons`. The rest has not.
 
 A text command ends at `)`. `km.move(10,-5)`, `.move(10,-5)` and `move(10,-5)` are the
 same. A command with no arguments reads the value back. Replies end with `>>> `.
@@ -16,6 +17,7 @@ same. A command with no arguments reads the value back. Replies end with `>>> `.
 |---|---|
 | `km.move(x,y)` | add relative movement; it goes out in the next report |
 | `km.move(x,y,ms)` | same, spread evenly over `ms` milliseconds (up to 1000) |
+| `km.move(0,0)` | one report with no movement in it, in place of the mouse's next NAK (see "Timed steps") |
 | `km.move_now(x,y)` | add movement, never spread |
 | `km.wheel(n)` | add scroll steps |
 | `km.pan(n)` | add horizontal scroll steps. Only for a mouse whose report has an 8-bit horizontal scroll byte; on any other mouse it does nothing |
@@ -51,6 +53,34 @@ dt up to 4095, dx and dy from -2048 to 2047.
 | `km.play(first,count)` | play `count` steps from `first` |
 | `km.play()` | 1 while playing |
 | `km.stop()` | stop playing and drop what is left |
+
+A fifth argument of 1 with `dx = dy = 0` makes the step end in a report with no movement:
+`km.curve(i,dt_us,0,0,1)`. (It is stored as dx = -2048, so a move may use -2047 to 2047.)
+
+## Timed steps (not MAKCU)
+
+A plain `km.move` goes out in the next report after it arrives, and each one in a report
+of its own (up to four wait their turn), so its timing is the second PC's: a move every few milliseconds shows as one lump every few milliseconds. A
+timed step is played by the FPGA on its own clock instead, one after another, however the
+commands arrive. Send them a few milliseconds ahead of when they are due.
+
+| Command | What it does |
+|---|---|
+| `km.step(dt_us)` | wait `dt_us` microseconds (1 to 65535) |
+| `km.step(dt_us,dx,dy)` | move (dx, dy) spread evenly over `dt_us`; one count comes when the time is up |
+| `km.step(dt_us,0,0)` | wait, then one report with no movement |
+
+For several counts in one report, wait first and then give them a step of 1 microsecond:
+`km.step(374)` `km.step(1,3,-1)`.
+
+While a step is being played the decoder reads no further command; what is sent ahead
+waits in the command port's buffer (about a kilobyte on the USB command port). A command
+of a few bytes reaches the FPGA in about 4 microseconds a byte, so steps that are far
+shorter than their own text takes to arrive cannot be played on time.
+
+A report with no movement is what some mice send when the sensor saw motion too small
+for a count. The relay only makes one where the mouse itself is silent, and a report of
+the mouse's own that arrives first uses the request up. They are not made behind a hub.
 
 ## Choosing the device (not MAKCU)
 

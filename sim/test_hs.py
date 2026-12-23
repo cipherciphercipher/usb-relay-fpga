@@ -188,7 +188,12 @@ def test_hs_naks_stall_nyet_and_ping_pass_through(record):
     assert func.stats["ping"] >= 2
     for name in ("NAK", "STALL", "NYET", "PING", "ACK"):
         assert st["pids"].get(name, 0) > 0, st["pids"]
-    assert st["pids"]["NAK"] == func.stats["nak"]
+    # The one-poll hold shifts interrupt NAKs: the relay NAKs the host while storing the
+    # first report of a burst, and hands over a stored report on a poll where the device
+    # itself NAKs.  Those held transactions are not byte-for-byte pairs, so compare_hs
+    # does not count them here.  The cumulative balance still holds (asserted at line 185:
+    # host NAKs == device NAKs); the byte-matched pass-through NAKs are a subset.
+    assert 0 < st["pids"]["NAK"] <= func.stats["nak"]
 
 
 def test_hs_too_slow_device_times_out_like_without_relay(record):
@@ -501,7 +506,11 @@ def test_hs_every_packet_type_and_length(phy, record):
     assert not b.phy_errors(), b.phy_errors()[:3]
     assert not b.bus_h.hs_collisions and not b.bus_d.hs_collisions
     st = compare_hs(b, since)
-    assert st["packets"] == n
+    # One split-loop IN (i=1: addr 1, ep 1) lands on the enumerated mouse's held interrupt
+    # endpoint, so the device-agnostic hold correctly arms, stores the device DATA and NAKs
+    # the host.  compare_hs counts that as a held poll and excludes its reply from the
+    # byte-for-byte pairs, so the pass-through packet count is short by held_polls.
+    assert st["packets"] == n - st["held_polls"]
     s = b.status()
     assert s["drop_down"] == 0 and s["drop_up"] == 0
     record(phy=phy, packets=n, longest_bytes=1024, clock_mismatch_ppm=1000,

@@ -278,12 +278,23 @@ def test_parser_bad_crc_lost_ack_and_naks(speed, record):
 
     b.run(go(), 800 * MS)
     r = tap.read()
-    assert b.host.crc_errors == 1                       # the damaged report
-    assert b.func.stats["retry"] == 2                   # damaged report + lost ACK
+    if speed == "hs":
+        # The HS hold sits between host and device and absorbs the error dynamics this test
+        # drives at the wire.  A bad-CRC device report is never stored or forwarded, so the
+        # host never sees a bad CRC (the relay regenerates a fresh one); and the damaged
+        # host ACK is answered relay-side, so the device is never asked to retransmit and
+        # makes no repeat.  Only the bad-CRC report (#3) causes a device retry.  The parser
+        # taps the raw PHY lines, so it still sees both corrupted packets (r["bad"]==2) and
+        # keeps every report exactly once.
+        assert b.host.crc_errors == 0
+        assert b.func.stats["retry"] == 1               # only the bad-CRC report retried
+    else:
+        assert b.host.crc_errors == 1                   # the damaged report
+        assert b.func.stats["retry"] == 2               # damaged report + lost ACK
     assert tap.mouse == sent, [x.hex() for x in tap.mouse]
     assert tap.missed == 0
     assert r["bad"] == 2, r                             # bad data CRC, bad ACK PID
-    assert r["repeats"] == 1, r
+    assert r["repeats"] == (0 if speed == "hs" else 1), r
     assert r["naks"] >= 2 * n, r
     record(speed=speed, parser_reports=len(tap.mouse), parser_bad=r["bad"],
            parser_repeats=r["repeats"], parser_naks=r["naks"])

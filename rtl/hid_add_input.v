@@ -169,7 +169,7 @@ module hid_add_state (
     input  wire        mv_valid,
     output wire        mv_ready,
     input  wire [1:0]  mv_kind,         // 0 x/y, 1 wheel, 2 pan, 3 discard pending
-    input  wire        mv_now,          // TODO: spreading over reports (curves) ignored
+    input  wire        mv_now,          // x/y: a whole move from a command, not a renderer count
     input  wire [15:0] mv_x,
     input  wire [15:0] mv_y,
     input  wire [4:0]  btn_force_on,
@@ -207,6 +207,7 @@ module hid_add_state (
     output reg  [15:0] take_wh,
     output reg  [7:0]  take_pan,        // horizontal scroll
     output wire        add_moving,      // to km_cmd: movement is still waiting to go out
+    output wire        add_empty,       // a report with no movement in it is asked for
     output wire        m_want,          // to hid_track: there is something to put in a mouse report
     output wire        k_want,          //   ... in a keyboard report
 
@@ -223,15 +224,46 @@ module hid_add_state (
 );
     reg signed [31:0] acc_x, acc_y, acc_wh;
     reg signed [31:0] acc_pan;
+
+    // ---- whole moves, one to a report
+    // A move that comes whole from a command (mv_now) is meant as one report: the program
+    // that sent it has shaped its movement move by move.  Two of them often arrive
+    // within one report time of each other, sent a millisecond apart and carried in the
+    // same USB frame.  Added into one report they would show as one step twice the size
+    // and a report missing after it.  So up to four are kept in order and each report
+    // takes one: the oldest, on top of whatever else is owed (counts from the renderer,
+    // what a clamped take left over).  A fifth finds no room and is simply owed with the
+    // rest, so nothing is ever lost.
+    //
+    // acc_x / acc_y stay the total of everything owed.  All that is kept beside them is
+    // the sum of the queued moves behind the oldest (`rest`): a report is offered the
+    // total less that.
+    reg  signed [11:0] q_x [0:3];
+    reg  signed [11:0] q_y [0:3];
+    reg  [1:0]         q_rd, q_wr;
+    reg  [2:0]         q_n;
+    reg  signed [13:0] rest_x, rest_y;
+    reg                took_head;       // the take on its way includes the oldest queued move
+    wire [1:0]         q_rd1  = q_rd + 2'd1;
+    wire signed [11:0] nh_x   = q_x[q_rd1];     // the move behind the oldest
+    wire signed [11:0] nh_y   = q_y[q_rd1];
+    wire signed [31:0] offer_x = acc_x - {{18{rest_x[13]}}, rest_x};
+    wire signed [31:0] offer_y = acc_y - {{18{rest_y[13]}}, rest_y};
     reg               take_void;        // "discard pending" came while a take was on the wire
     reg               take_held;        // the take is kept for the next report (m_hold)
+    // A move of (0, 0) asks for one report with no movement in it: a mouse sends those
+    // when its sensor saw motion too small to make a count.  The next report the host
+    // takes, made here or the mouse's own, uses the request up.
+    reg               empty_req;
+    assign add_empty  = empty_req;
 
     assign mv_ready   = 1'b1;
     assign key_ready  = 1'b1;
     assign btn_set    = btn_force_on;
     assign btn_clr    = btn_force_off | btn_lock;
     assign axis_block = axis_lock;
-    assign m_want     = add_moving || (btn_set != 5'd0) || (btn_clr != 5'd0) || (axis_block != 6'd0);
+    assign m_want     = add_moving || empty_req || (btn_set != 5'd0) || (btn_clr != 5'd0) ||
+                        (axis_block != 6'd0);
     assign take_held_o = take_held;
     assign k_want     = (key_add != 48'd0) || (key_blk != 32'd0);
 
@@ -286,6 +318,26 @@ module hid_add_state (
     reg signed [31:0] nx, ny, nw;
     reg signed [31:0] np;
     wire    discard = mv_valid && mv_kind == 2'd3;
+    wire    q_fits  = mv_x[15:11] == {5{mv_x[11]}} && mv_y[15:11] == {5{mv_y[11]}};
+    wire    q_pop   = m_ack && !take_void && took_head;
+    wire    q_push  = mv_valid && mv_kind == 2'd0 && mv_now && q_fits &&
+                      (mv_x != 16'd0 || mv_y != 16'd0) && (q_n != 3'd4 || q_pop);
+    // the queue after this clock: is there still a move behind the one leaving, and does
+    // the one arriving go behind another
+    wire    q_more  = q_n > 3'd1;
+    wire    q_back  = q_push && (q_pop ? q_more : q_n != 3'd0);
+    reg signed [13:0] nrx, nry;
+    always @(*) begin
+        nrx = rest_x;  nry = rest_y;
+        if (q_pop && q_more) begin      // the move behind becomes the oldest
+            nrx = nrx - {{2{nh_x[11]}}, nh_x};
+            nry = nry - {{2{nh_y[11]}}, nh_y};
+        end
+        if (q_back) begin
+            nrx = nrx + {{2{mv_x[11]}}, mv_x[11:0]};
+            nry = nry + {{2{mv_y[11]}}, mv_y[11:0]};
+        end
+    end
     wire signed [31:0] l8s = {25'd0, lim8};
 
     // a move and an ACK in the same clock both count
@@ -313,16 +365,37 @@ module hid_add_state (
             take_x <= 0; take_y <= 0; take_wh <= 0; take_pan <= 0;
             take_void <= 1'b0;
             take_held <= 1'b0;
+            empty_req <= 1'b0;
+            rest_x <= 14'sd0;  rest_y <= 14'sd0;
+            q_rd <= 2'd0;  q_wr <= 2'd0;  q_n <= 3'd0;
+            took_head <= 1'b0;
         end else begin
             acc_x <= nx;  acc_y <= ny;  acc_wh <= nw;  acc_pan <= np;
+            if (discard) begin
+                rest_x <= 14'sd0;  rest_y <= 14'sd0;
+                q_rd <= 2'd0;  q_wr <= 2'd0;  q_n <= 3'd0;
+                took_head <= 1'b0;
+            end else begin
+                rest_x <= nrx;  rest_y <= nry;
+                if (q_push) begin
+                    q_x[q_wr] <= mv_x[11:0];
+                    q_y[q_wr] <= mv_y[11:0];
+                    q_wr <= q_wr + 2'd1;
+                end
+                if (q_pop) q_rd <= q_rd + 2'd1;
+                q_n <= q_n + {2'd0, q_push} - {2'd0, q_pop};
+            end
+            if (m_ack || discard) empty_req <= 1'b0;
+            if (mv_valid && mv_kind == 2'd0 && mv_x == 16'd0 && mv_y == 16'd0) empty_req <= 1'b1;
 
             // report cycle
             // A discard in the clock of m_start or m_hold counts for the take that is
             // on its way: it goes out as latched and is not owed afterwards.
             if (m_start) begin
                 if (!take_held) begin
-                    take_x    <= clamp(acc_x,  cw_x,  lim16, lim12, lim8);
-                    take_y    <= clamp(acc_y,  cw_y,  lim16, lim12, lim8);
+                    take_x    <= clamp(offer_x, cw_x,  lim16, lim12, lim8);
+                    take_y    <= clamp(offer_y, cw_y,  lim16, lim12, lim8);
+                    if (!discard) took_head <= q_n != 3'd0;
                     take_wh   <= clamp(acc_wh, cw_wh, lim16, lim12, lim8);
                     take_pan  <= !m_pan_ok      ? 8'd0 :
                                  (acc_pan > l8s)  ? l8s[7:0] :
@@ -335,6 +408,7 @@ module hid_add_state (
                 take_held <= 1'b1;
                 if (discard) take_void <= 1'b1;
             end else if (m_ack || (m_lost && !take_held)) begin
+                took_head <= 1'b0;                          // lost: the queued move stays where it is
                 take_x <= 0; take_y <= 0; take_wh <= 0;     // lost: stays in the accumulator
                 take_pan <= 0;
                 take_void <= 1'b0;
@@ -388,520 +462,6 @@ module hid_add_state (
                     default: ;
                 endcase
             end
-        end
-    end
-endmodule
-
-// -------------------------------------------------------------------------------------
-// High-speed packet tracker.  Watches both PHYs' receive streams as hs_channel sees them
-// and says which device packet is a mouse or keyboard report, and what became of it.
-//
-//   host:   IN token to the mouse's (or keyboard's) report endpoint     -> armed
-//   device: DATA0 / DATA1                                               -> the report
-//           anything else (NAK, STALL), or nothing                      -> not this time
-//   host:   ACK                                                         -> the report counted
-//           anything else                                               -> it did not
-//
-// Which endpoint: the first configured mouse entry and the first configured keyboard
-// entry of usb_parser's endpoint table.
-//
-// The token is decoded here, straight from the host PHY's bytes, not taken from
-// usb_parser: the answer has to be known before the device's packet starts, and the
-// parser only knows at the end of the token.
-//
-// Report length.  The rewrite replaces the two CRC bytes at a known position, so the
-// payload length has to be known before the packet arrives.  It is learned: the length
-// of the last report (with the mapped report ID, if the device uses IDs) that went by
-// unchanged and was ACKed.  Until one has, nothing is changed.  If a report turns out
-// to have another length, the host sees a bad CRC and drops it, the device sends it
-// again at the next poll, and the length is learned again before anything else is
-// changed.
-// -------------------------------------------------------------------------------------
-module hid_track (
-    input  wire         clk,
-    input  wire         rst,
-    input  wire         en,             // high-speed relay running
-
-    input  wire         h_sop,          // host side PHY
-    input  wire         h_valid,
-    input  wire [7:0]   h_data,
-    input  wire         d_sop,          // device side PHY
-    input  wire         d_valid,
-    input  wire [7:0]   d_data,
-    input  wire         d_eop,
-    input  wire         d_err,
-
-    input  wire [191:0] ep_table,       // usb_parser
-    input  wire [3:0]   sel_m,          // {chosen, entry}: which mouse, which keyboard
-    input  wire [3:0]   sel_k,
-    input  wire [7:0]   m_id,           // report IDs from the map, 0 = none
-    input  wire [7:0]   k_id,
-    input  wire         m_want,         // there is something to put in a mouse report
-    input  wire         k_want,
-    input  wire         rw_live,        // hid_hs_rewrite is still changing the current packet
-    input  wire         d_made,         // with d_sop: this packet was made by hid_idle
-    input  wire         rpt_end,        // usb_parser: a report packet from the device ended,
-    input  wire         rpt_ok,         //   good CRC and not a repeat of the one before,
-    input  wire [2:0]   rpt_slot,       //   on this endpoint-table entry
-    input  wire         lay_pend,       // hid_map: a new layout is arriving or waiting
-    output wire         lay_hold,       // a report is on its way: hid_map keeps its layout
-    output wire         settle,         // the chosen entry's layout is still on its way
-
-    output reg          arm_csp,        // the last IN token came after a complete-split
-    output wire [1:0]   ss_hit,         // this host byte ends a start-split's IN token to this endpoint
-    output reg          sp_good,        // strobe: the device's report that just passed counts
-                                        //   as delivered (split: there is no ACK to see)
-    output reg          ev_add,         // with ev_commit: that report carried the take
-    output wire [1:0]   arm_kind,       // the next device packet answers a poll of this endpoint
-    output wire [1:0]   tk_hit,         // this host byte ends an IN token to this endpoint
-    output reg  [1:0]   ackd,           // strobe: a changed report of this kind was ACKed
-    output wire [1:0]   ep_have,        // {mouse, keyboard} endpoint known and configured
-    output reg  [2:0]   m_slot,         // endpoint-table entry of that mouse / keyboard
-    output reg  [2:0]   k_slot,
-    output reg  [2:0]   arm_slot,       // entry the last IN token was for ...
-    output reg          arm_slot_v,     //   if it was for one
-    output reg  [7:0]   slot_ok,        // entry is a configured endpoint
-    output wire         ev_start,       // for the report stream: a report on entry arm_slot begins,
-    output wire         ev_byte,        //   a byte of it (after the PID, CRC included),
-    output reg          ev_commit,      //   the host ACKed it,
-    output reg          ev_mod,         //   and it was one that was changed or made here
-    output wire         go,             // the device packet that starts next is to be changed
-    output wire [1:0]   go_kind,        //   1 keyboard, 2 mouse
-    output wire [5:0]   go_len,         //   its payload length
-    output reg          m_start,        // strobes for hid_add_state
-    output reg          m_ack,
-    output reg          m_lost,
-    output reg          m_hold,
-    output reg  [15:0]  n_changed,      // reports changed and ACKed
-    output reg  [7:0]   n_lost          // reports changed and not ACKed, or of the wrong length
-);
-    localparam [7:0] PID_IN = 8'h69, PID_DATA0 = 8'hC3, PID_DATA1 = 8'h4B, PID_ACK = 8'hD2,
-                     PID_SPLIT = 8'h78, PID_MDATA = 8'h0F;
-    localparam [1:0] K_KBD = 2'd1, K_MOUSE = 2'd2;
-
-    // ---- which endpoints.  Registered, with the CRC5 their IN token must carry, so
-    // that the match on the host's token bytes is short.
-    reg        m_have, k_have, same_ep;
-    reg [6:0]  m_addr, k_addr;
-    reg [3:0]  m_ep, k_ep;
-    reg [4:0]  m_crc, k_crc;
-    reg        n_m_have, n_k_have;
-    reg [6:0]  n_m_addr, n_k_addr;
-    reg [3:0]  n_m_ep, n_k_ep;
-    reg [2:0]  n_m_slot, n_k_slot;
-    integer    i;
-    wire [23:0] e_m = ep_table[24*sel_m[2:0] +: 24];
-    wire [23:0] e_k = ep_table[24*sel_k[2:0] +: 24];
-    always @(*) begin : pick
-        n_m_have = 1'b0;  n_m_addr = 7'd0;  n_m_ep = 4'd0;
-        n_k_have = 1'b0;  n_k_addr = 7'd0;  n_k_ep = 4'd0;
-        n_m_slot = 3'd0;  n_k_slot = 3'd0;
-        for (i = 7; i >= 0; i = i - 1)
-            if (ep_table[24*i + 23] && ep_table[24*i + 22]) begin
-                if (ep_table[24*i + 20 +: 2] == K_MOUSE) begin
-                    n_m_have = 1'b1;  n_m_addr = ep_table[24*i + 13 +: 7];  n_m_ep = ep_table[24*i + 9 +: 4];
-                    n_m_slot = i;
-                end
-                if (ep_table[24*i + 20 +: 2] == K_KBD) begin
-                    n_k_have = 1'b1;  n_k_addr = ep_table[24*i + 13 +: 7];  n_k_ep = ep_table[24*i + 9 +: 4];
-                    n_k_slot = i;
-                end
-            end
-        // a chosen entry replaces the first one found; if it is not (or no longer) a
-        // configured endpoint of that kind, nothing is changed for that kind
-        if (sel_m[3]) begin
-            n_m_have = e_m[23] && e_m[22] && e_m[21:20] == K_MOUSE;
-            n_m_slot = sel_m[2:0];
-            n_m_addr = e_m[19:13];  n_m_ep = e_m[12:9];
-        end
-        if (sel_k[3]) begin
-            n_k_have = e_k[23] && e_k[22] && e_k[21:20] == K_KBD;
-            n_k_slot = sel_k[2:0];
-            n_k_addr = e_k[19:13];  n_k_ep = e_k[12:9];
-        end
-    end
-
-    function [4:0] crc5_11(input [10:0] d);     // as sent: bit 0 first
-        integer n;
-        reg [4:0] c;
-        begin
-            c = 5'h1F;
-            for (n = 0; n < 11; n = n + 1)
-                c = (c[0] ^ d[n]) ? ((c >> 1) ^ 5'h14) : (c >> 1);
-            crc5_11 = ~c;
-        end
-    endfunction
-
-    // ---- token
-    always @(posedge clk) begin
-        m_have  <= n_m_have;  m_addr <= n_m_addr;  m_ep <= n_m_ep;
-        k_have  <= n_k_have;  k_addr <= n_k_addr;  k_ep <= n_k_ep;
-        m_crc   <= crc5_11({n_m_ep, n_m_addr});
-        k_crc   <= crc5_11({n_k_ep, n_k_addr});
-        same_ep <= n_m_have && n_k_addr == n_m_addr && n_k_ep == n_m_ep;
-        m_slot  <= n_m_slot;  k_slot <= n_k_slot;
-    end
-
-    // which entry an IN token is for, whatever its kind: worked out the clock after the
-    // token, long before the device answers
-    reg        sp_sc;                   // SC bit of the SPLIT packet going by
-    reg        sp_tok;                  // the host packet before this one was a SPLIT ...
-    reg        sp_tsc;                  //   a complete-split
-    reg [10:0] tq;
-    reg        tq_v, tq_ss;
-    // Split transactions: an entry whose report came in pieces (the hub answers MDATA
-    // for all but the last piece) is left alone until its next start-split.
-    reg [7:0]  sp_md;
-    integer    e;
-    always @(posedge clk) begin
-        tq_v <= 1'b0;
-        for (e = 0; e < 8; e = e + 1)
-            slot_ok[e] <= ep_table[24*e + 23] && ep_table[24*e + 22];
-        if (rst || !en) begin
-            arm_slot_v <= 1'b0;
-            sp_md      <= 8'd0;
-        end else begin
-            if (h_sop) arm_slot_v <= 1'b0;
-            if (tk_now) begin
-                tq    <= {tk_addr, tk_ep};
-                tq_v  <= 1'b1;
-                tq_ss <= sp_tok && !sp_tsc;
-            end
-            if (tq_v)
-                for (e = 0; e < 8; e = e + 1)
-                    if (slot_ok[e] && ep_table[24*e + 9 +: 11] == tq) begin
-                        arm_slot   <= e;
-                        arm_slot_v <= 1'b1;
-                        if (tq_ss) sp_md[e] <= 1'b0;
-                    end
-            if (d_sop && arm_slot_v && arm_csp && d_data == PID_MDATA) sp_md[arm_slot] <= 1'b1;
-        end
-    end
-    reg [7:0]  tk_pid, tk_b1;
-    reg [1:0]  tk_n;
-    wire [6:0] tk_addr = tk_b1[6:0];
-    wire [3:0] tk_ep   = {h_data[2:0], tk_b1[7]};
-    wire       tk_now  = h_valid && tk_n == 2'd1 && tk_pid == PID_IN;
-    wire       tk_m    = tk_now && m_have && tk_addr == m_addr && tk_ep == m_ep &&
-                         h_data[7:3] == m_crc;
-    wire       tk_k    = tk_now && k_have && tk_addr == k_addr && tk_ep == k_ep &&
-                         h_data[7:3] == k_crc && !same_ep;
-
-    // ---- state
-    reg [1:0]  armed;                   // kind of the report the next device packet may be
-    reg        arm_mod;                 //   and it is to be changed
-    reg        flying;                  // inside that device packet
-    reg [1:0]  cur;
-    reg        cur_mod;
-    reg [6:0]  cnt;                     // bytes after its PID
-    reg [7:0]  first;
-    reg [1:0]  wait_ack;                // kind of the report the host is to ACK
-    reg        wa_mod;
-    reg [5:0]  wa_len;
-    reg        take_out;                // m_start given, no m_ack / m_lost / m_hold yet
-    reg        take_wire;               //   and the take has gone out in a report
-    reg        m_len_ok, k_len_ok;
-    reg [5:0]  m_len, k_len;
-    // Every entry's last ACKed report: its length and first byte.  Kept for all of them,
-    // so that an endpoint chosen later needs no report of its own first.
-    reg [7:0]  sl_ok;
-    reg [5:0]  sl_len [0:7];
-    reg [7:0]  sl_first [0:7];
-    reg [2:0]  cur_slot, wa_slot;
-    reg        wa_any;
-    reg [5:0]  wa_alen;
-    reg [7:0]  wa_first;
-    integer    se;
-
-    // ---- split transactions (a full- or low-speed device behind a high-speed hub).
-    // The host sends SPLIT + IN.  After a start-split nothing comes back; the report
-    // (or NAK, NYET, MDATA) answers a later complete-split, and the host sends no ACK
-    // for it: the hub has already ACKed the device.  So:
-    //   - "the host took it" is usb_parser's word that the device's packet was good
-    //     and new (rpt_end, rpt_ok), a few clocks after the packet; for a report made
-    //     here it is the end of that report
-    //   - the take is only held then (m_hold): if the host did not get the packet it
-    //     asks again with another complete-split, the same report comes again and has
-    //     to carry the same take.  It is settled (m_ack) at the next start-split to
-    //     the endpoint, which is the host moving on.
-    // The SPLIT packet's own CRC is not checked here; the hub checks it.
-    reg        cur_sp, cur_made;        // the device packet going by answers a complete-split / was made here
-    reg        wa_sp, wa_made;
-    reg        sp_take;                 // a held take waits for the next start-split
-    reg [1:0]  sp_owed;                 // {mouse, keyboard}: a made report waits for it too
-    assign ss_hit = !(sp_tok && !sp_tsc) ? 2'd0 : tk_m ? K_MOUSE : tk_k ? K_KBD : 2'd0;
-    wire       v_now  = wa_sp && (wa_made || (rpt_end && rpt_slot == wa_slot));
-    wire       fin    = h_sop || v_now;
-    wire       fin_ok = h_sop ? h_data == PID_ACK : (wa_made || rpt_ok);
-    wire       wa_kb  = wait_ack == K_MOUSE;       // index into sp_owed
-
-    assign arm_kind = armed;
-    assign ev_start = en && d_sop && is_data && (armed != 2'd0 || arm_slot_v);
-    assign ev_byte  = d_valid && flying;
-    assign tk_hit   = tk_m ? K_MOUSE : tk_k ? K_KBD : 2'd0;
-    assign ep_have  = {m_have, k_have};
-    assign go      = armed != 2'd0 && arm_mod;
-    assign go_kind = armed;
-    assign go_len  = (armed == K_MOUSE) ? m_len : k_len;
-
-    wire [6:0] payload = cnt - 7'd2;
-    wire [7:0] cur_id  = (cur == K_MOUSE) ? m_id : k_id;
-    wire [5:0] cur_len = (cur == K_MOUSE) ? m_len : k_len;
-    wire       is_data = d_data == PID_DATA0 || d_data == PID_DATA1;
-
-    reg [2:0] m_slot_q, k_slot_q;
-    reg [2:0] m_set, k_set;             // not 0: the chosen entry's layout is still on its way
-    assign lay_hold = armed != 2'd0 || flying || wait_ack != 2'd0 || wa_any;
-    assign settle   = m_set != 3'd0 || k_set != 3'd0;
-    // this poll's report is to be changed
-    wire m_arm = m_want && m_len_ok && m_set == 3'd0 && m_slot == m_slot_q && !lay_pend &&
-                 !(sp_tok && sp_md[m_slot]);
-    wire k_arm = k_want && k_len_ok && k_set == 3'd0 && k_slot == k_slot_q && !lay_pend &&
-                 !(sp_tok && sp_md[k_slot]);
-    always @(posedge clk) begin
-        m_slot_q <= m_slot;
-        k_slot_q <= k_slot;
-        m_start <= 1'b0;
-        m_ack   <= 1'b0;
-        m_lost  <= 1'b0;
-        m_hold  <= 1'b0;
-        ackd    <= 2'd0;
-        ev_commit <= 1'b0;
-        ev_add    <= 1'b0;
-        sp_good   <= 1'b0;
-
-        if (rst || !en) begin
-            tk_n <= 2'd3;  armed <= 2'd0;  arm_mod <= 1'b0;  flying <= 1'b0;
-            wait_ack <= 2'd0;  take_out <= 1'b0;
-            m_len_ok <= 1'b0;  k_len_ok <= 1'b0;  m_set <= 3'd0;  k_set <= 3'd0;
-            sl_ok <= 8'd0;  wa_any <= 1'b0;
-            sp_tok <= 1'b0;  arm_csp <= 1'b0;  wa_sp <= 1'b0;  sp_take <= 1'b0;  sp_owed <= 2'd0;
-            tk_pid <= 8'd0;
-            if (rst) begin
-                n_changed <= 16'd0;  n_lost <= 8'd0;
-            end
-            if (take_out) m_lost <= 1'b1;
-        end else begin
-            // ---- device side
-            if (d_sop) begin
-                armed  <= 2'd0;
-                flying <= 1'b0;
-                cur_sp   <= arm_csp;
-                cur_made <= d_made;
-                if (armed != 2'd0 && is_data) begin
-                    flying  <= 1'b1;
-                    cur     <= armed;
-                    cur_mod <= arm_mod;
-                    cnt     <= 7'd0;
-                    if (take_out) take_wire <= 1'b1;
-                end else if (take_out) begin            // NAK, STALL: no report this time
-                    take_out <= 1'b0;
-                    m_lost   <= 1'b1;
-                end
-                // a report of an endpoint that is not the chosen one: only watched
-                if (armed == 2'd0 && arm_slot_v && is_data) begin
-                    flying  <= 1'b1;
-                    cur     <= 2'd0;
-                    cur_mod <= 1'b0;
-                    cnt     <= 7'd0;
-                end
-                cur_slot <= arm_slot;
-            end
-            if (d_valid && flying) begin
-                if (cnt == 7'd0) first <= d_data;
-                if (cnt != 7'd127) cnt <= cnt + 7'd1;
-            end
-            if (d_eop && flying) begin
-                flying <= 1'b0;
-                if (cur_mod) begin
-                    if (!d_err && rw_live && payload == {1'b0, cur_len}) begin
-                        wait_ack <= cur;
-                        wa_mod   <= 1'b1;
-                        wa_slot  <= cur_slot;
-                        wa_sp    <= cur_sp;
-                        wa_made  <= cur_made;
-                    end else begin
-                        // wrong length (the host will see a bad CRC), or a report with
-                        // another ID that was left alone
-                        if (rw_live) begin
-                            if (cur == K_MOUSE) m_len_ok <= 1'b0; else k_len_ok <= 1'b0;
-                            sl_ok[cur_slot] <= 1'b0;
-                            if (n_lost != 8'hFF) n_lost <= n_lost + 8'd1;
-                        end else if (!d_err && cnt >= 7'd3 && cnt <= 7'd65 &&
-                                     !(cur_sp && sp_md[cur_slot])) begin
-                            // another report ID, passed unchanged: still part of the
-                            // stream, and behind a hub it counts for the split
-                            wa_sp    <= cur_sp;
-                            wa_made  <= 1'b0;
-                            wa_any   <= arm_slot_v;
-                            wa_slot  <= cur_slot;
-                            wa_alen  <= payload[5:0];
-                            wa_first <= first;
-                        end
-                        // a receive error may or may not reach the host as one; a
-                        // wrong length always gives it a bad CRC
-                        if (take_out) begin
-                            take_out <= 1'b0;
-                            if (d_err) begin
-                                m_hold <= 1'b1;
-                                if (cur_sp) sp_take <= 1'b1;
-                            end else begin
-                                m_lost <= 1'b1;
-                            end
-                        end
-                    end
-                end else if (!d_err && cnt >= 7'd3 && cnt <= 7'd65 && !(cur_sp && sp_md[cur_slot])) begin
-                    wa_sp    <= cur_sp;
-                    wa_made  <= 1'b0;
-                    wa_any   <= arm_slot_v;             // unchanged: learn its length if ACKed
-                    wa_slot  <= cur_slot;
-                    wa_alen  <= payload[5:0];
-                    wa_first <= first;
-                    if (cur != 2'd0 && (cur_id == 8'd0 || first == cur_id)) begin
-                        wait_ack <= cur;
-                        wa_mod   <= 1'b0;
-                        wa_len   <= payload[5:0];
-                    end
-                end
-            end
-
-            // ---- what became of the report: the host's next packet, or (split) the
-            // parser's word on the device's packet
-            if (fin) begin
-                wait_ack <= 2'd0;
-                wa_any   <= 1'b0;
-                wa_sp    <= 1'b0;
-                if ((wa_any || (wait_ack != 2'd0 && wa_mod)) && fin_ok &&
-                    !(v_now && wa_made && sp_owed[wa_kb])) begin
-                    ev_commit <= 1'b1;
-                    ev_mod    <= wait_ack != 2'd0 && wa_mod;
-                end
-                if (wa_any && fin_ok) begin
-                    sl_ok[wa_slot]    <= 1'b1;
-                    sl_len[wa_slot]   <= wa_alen;
-                    sl_first[wa_slot] <= wa_first;
-                end
-                if (v_now && !wa_made && fin_ok) sp_good <= 1'b1;
-                if (wait_ack != 2'd0 && fin_ok) begin
-                    if (wa_mod) begin
-                        if (v_now && wa_made) begin
-                            // made here, split: the rest waits for the next start-split
-                            if (!sp_owed[wa_kb] && n_changed != 16'hFFFF) n_changed <= n_changed + 16'd1;
-                            sp_owed[wa_kb] <= 1'b1;
-                        end else begin
-                            ackd <= wait_ack;
-                            if (n_changed != 16'hFFFF) n_changed <= n_changed + 16'd1;
-                        end
-                        if (take_out) begin
-                            take_out <= 1'b0;
-                            ev_add   <= 1'b1;
-                            if (v_now) begin
-                                m_hold  <= 1'b1;
-                                sp_take <= 1'b1;
-                            end else begin
-                                m_ack <= 1'b1;
-                            end
-                        end
-                    end else if (wait_ack == K_MOUSE) begin
-                        m_len_ok <= 1'b1;  m_len <= wa_len;
-                    end else begin
-                        k_len_ok <= 1'b1;  k_len <= wa_len;
-                    end
-                end else begin
-                    if (wait_ack != 2'd0 && wa_mod && !v_now && n_lost != 8'hFF) n_lost <= n_lost + 8'd1;
-                    if (take_out) begin
-                        take_out <= 1'b0;
-                        if (v_now) begin
-                            m_lost <= 1'b1;             // bad, or the repeat of a report whose take is held
-                        end else if (take_wire) begin
-                            m_hold <= 1'b1;
-                            if (cur_sp) sp_take <= 1'b1;
-                        end else begin
-                            m_lost <= 1'b1;
-                        end
-                    end
-                end
-            end
-
-            // ---- host side
-            if (h_sop) begin
-                tk_pid   <= h_data;
-                tk_n     <= 2'd0;
-                armed    <= 2'd0;
-                sp_tok   <= tk_pid == PID_SPLIT;
-                sp_tsc   <= sp_sc;
-            end else if (h_valid) begin
-                if (tk_n == 2'd0) begin
-                    tk_b1 <= h_data;
-                    sp_sc <= h_data[7];
-                end
-                if (tk_n != 2'd3) tk_n <= tk_n + 2'd1;
-                if (tk_now) arm_csp <= sp_tok && sp_tsc;
-                if (tk_m && sp_tok && !sp_tsc) begin
-                    // start-split: nothing comes back now.  The host has moved on from
-                    // the last report on this endpoint.
-                    if (sp_owed[1]) ackd <= K_MOUSE;
-                    sp_owed[1] <= 1'b0;
-                    if (sp_take) m_ack <= 1'b1;
-                    sp_take <= 1'b0;
-                end else if (tk_m) begin
-                    armed   <= K_MOUSE;
-                    arm_mod <= m_arm;
-                    if (m_arm) begin
-                        m_start   <= 1'b1;
-                        take_out  <= 1'b1;
-                        take_wire <= 1'b0;
-                    end
-                end else if (tk_k && sp_tok && !sp_tsc) begin
-                    if (sp_owed[0]) ackd <= K_KBD;
-                    sp_owed[0] <= 1'b0;
-                end else if (tk_k) begin
-                    armed   <= K_KBD;
-                    arm_mod <= k_arm;
-                end
-            end
-            // a held take whose endpoint is no longer the chosen one: it went out, count it
-            if (sp_take && (m_slot != m_slot_q || !m_have)) begin
-                m_ack   <= 1'b1;
-                sp_take <= 1'b0;
-            end
-            if (sp_owed[0] && (k_slot != k_slot_q || !k_have)) begin
-                ackd <= K_KBD;
-                sp_owed[0] <= 1'b0;
-            end
-            if (sp_owed[1] && (m_slot != m_slot_q || !m_have)) begin
-                ackd <= K_MOUSE;
-                sp_owed[1] <= 1'b0;
-            end
-            // Another endpoint was chosen, or a new layout came for the chosen one.  The
-            // layout follows m_slot / k_slot a few clocks later (usb_sniffer's store,
-            // then hid_map), and later still when a report is on its way (lay_hold).
-            // Nothing is changed until it is there; then the report length is the one
-            // last seen on that entry, if that report began with the layout's report ID.
-            if (m_slot != m_slot_q) begin
-                m_set <= 3'd5;
-            end else if (lay_pend) begin
-                if (m_set == 3'd0) m_set <= 3'd1;
-            end else if (m_set > 3'd1) begin
-                m_set <= m_set - 3'd1;
-            end else if (m_set == 3'd1 && !lay_hold) begin
-                m_set    <= 3'd0;
-                m_len_ok <= sl_ok[m_slot] && (m_id == 8'd0 || sl_first[m_slot] == m_id);
-                m_len    <= sl_len[m_slot];
-            end
-            if (k_slot != k_slot_q) begin
-                k_set <= 3'd5;
-            end else if (lay_pend) begin
-                if (k_set == 3'd0) k_set <= 3'd1;
-            end else if (k_set > 3'd1) begin
-                k_set <= k_set - 3'd1;
-            end else if (k_set == 3'd1 && !lay_hold) begin
-                k_set    <= 3'd0;
-                k_len_ok <= sl_ok[k_slot] && (k_id == 8'd0 || sl_first[k_slot] == k_id);
-                k_len    <= sl_len[k_slot];
-            end
-            for (se = 0; se < 8; se = se + 1)
-                if (!slot_ok[se]) sl_ok[se] <= 1'b0;
         end
     end
 endmodule
@@ -1232,479 +792,6 @@ module hid_hs_rewrite (
 endmodule
 
 // -------------------------------------------------------------------------------------
-// Idle device: answering the host's poll for it.
-//
-// A mouse that is not moving answers NAK, so there is no report to change.  When
-// something is waiting to go out, this module puts a report of its own on the device
-// stream in place of that NAK, in the same clock.  The report is the "nothing new"
-// report of that device: a mouse report with its last real button byte and every other
-// field 0, or the keyboard's last real report.  It then runs through hid_hs_rewrite
-// like a report from the device, which adds what is waiting; hid_track sees it as a
-// device packet and settles the take on the host's ACK as usual.
-//
-// Three things follow from sending a packet the device knows nothing about:
-//
-//   ACK      the host's ACK for it is not passed down to the device.
-//   toggle   the host's DATA0/DATA1 sequence for that endpoint is now one step ahead
-//            of the device's.  From then on the PID of the device's own reports is
-//            swapped (DATA0 <-> DATA1) on the way up, and swapped back by the next
-//            report made here.  The CRC16 does not cover the PID.
-//   resend   if no ACK is seen, nobody here knows whether the host took the report.
-//            The same report has to be offered again before anything else, as a device
-//            would.  So the next poll is kept from the device (the last byte of the IN
-//            token is damaged, the device ignores it) and answered from here.
-//
-// Behind a high-speed hub (split transactions) the NAK is the hub's answer to a
-// complete-split and the host sends no ACK.  The report made in its place counts once
-// the host starts the next split transaction on that endpoint (ss_hit); until then the
-// toggle is not moved, and if the host asks again with another complete-split it gets
-// the same report again, whatever the hub answers that time (NAK or NYET).
-//
-// Requests that put the endpoint's toggle back to DATA0 on the device (SET_CONFIGURATION,
-// SET_INTERFACE, CLEAR_FEATURE to an endpoint) clear the swap; so does a bus reset.
-//
-// Limits: the device must have had one report ACKed since it was configured (that is
-// where the length, the button byte and the toggle come from), and the report must be
-// at most 16 bytes long.  Otherwise nothing is made here and added input waits for the
-// device's next own report.
-// -------------------------------------------------------------------------------------
-module hid_idle (
-    input  wire         clk,
-    input  wire         rst,
-    input  wire         en,             // high-speed relay running
-    input  wire         clear,          // device gone or being reset
-
-    input  wire         h_sop,          // host side PHY
-    input  wire         h_valid,
-    input  wire [7:0]   h_data,
-    input  wire         d_sop,          // device side PHY
-    input  wire         d_valid,
-    input  wire [7:0]   d_data,
-    input  wire         d_eop,
-    input  wire         d_err,
-
-    // hid_track
-    input  wire [1:0]   arm_kind,       // the next device packet answers a poll of this endpoint
-    input  wire         go,             //   and is to be changed
-    input  wire [5:0]   go_len,
-    input  wire [1:0]   tk_hit,         // this byte ends an IN token to this endpoint
-    input  wire [1:0]   ackd,           // strobe: a changed report of this kind was ACKed
-    input  wire [1:0]   ep_have,        // {mouse, keyboard} endpoint known and configured
-    input  wire [2:0]   m_slot,         // endpoint-table entry of that mouse / keyboard
-    input  wire [2:0]   k_slot,
-    input  wire [2:0]   arm_slot,       // entry the last IN token was for, of any kind
-    input  wire         arm_slot_v,
-    input  wire [7:0]   slot_ok,
-    input  wire         arm_csp,        // that IN token came after a complete-split
-    input  wire [1:0]   ss_hit,         // this byte ends a start-split's IN token to this endpoint
-    input  wire         sp_good,        // strobe: the device's report that just passed counts as ACKed
-    input  wire         settle,         // another entry was chosen and its layout is on its way
-
-    input  wire [7:0]   m_id,
-    input  wire [7:0]   k_id,
-    input  wire [5:0]   m_btn_off,
-    input  wire [4:0]   m_btn_n,
-    input  wire [191:0] ep_table,
-    input  wire         add_moving,
-    input  wire [4:0]   btn_set,
-    input  wire [4:0]   btn_clr,
-    input  wire [47:0]  key_add,
-    input  wire [31:0]  key_blk,
-
-    output wire         s_sop,          // device stream with made reports and swapped PIDs
-    output wire         s_valid,
-    output wire [7:0]   s_data,
-    output wire         s_eop,
-    output wire         s_err,
-    output wire         s_made,         // with s_sop: this packet is made here
-    output wire         h_sop_o,        // host stream as the device is to see it
-    output wire [7:0]   h_data_o,
-    output reg          m_dirty,        // a button change has not reached the host yet
-    output reg          k_dirty         // a key change has not reached the host yet
-);
-    localparam [7:0] PID_NAK = 8'h5A, PID_DATA0 = 8'hC3, PID_DATA1 = 8'h4B, PID_ACK = 8'hD2,
-                     PID_SETUP = 8'h2D, PID_NYET = 8'h96, PID_MDATA = 8'h0F;
-    localparam [1:0] K_KBD = 2'd1, K_MOUSE = 2'd2;
-
-    function [15:0] crc16_byte;
-        input [15:0] c;
-        input [7:0]  d;
-        integer n;
-        reg [15:0] x;
-        begin
-            x = c;
-            for (n = 0; n < 8; n = n + 1)
-                x = (x[0] ^ d[n]) ? ((x >> 1) ^ 16'hA001) : (x >> 1);
-            crc16_byte = x;
-        end
-    endfunction
-
-    wire d_is_data = d_data == PID_DATA0 || d_data == PID_DATA1;
-
-    // ---- the device's last ACKed report, per kind
-    reg [127:0] base_m, base_k, sh;
-    reg [4:0]   blen_m, blen_k;         // payload bytes, 1..16
-    reg         bok_m, bok_k;
-    reg         next_m, next_k;         // the device's next PID is DATA1
-    // Host and device toggles differ: one bit per endpoint-table entry, because it
-    // stays true for an endpoint after another one has been chosen.
-    reg  [7:0]  flip;
-    wire        flip_m = flip[m_slot];
-    wire        flip_k = flip[k_slot];
-    reg  [2:0]  s_slot, m_slot_q, k_slot_q;
-    // Every entry's last report, so that an endpoint chosen later can be answered for
-    // at once: 16 bytes each in a memory, with length, next PID and "ACKed" beside it.
-    reg  [7:0]  rmem [0:127];
-    reg  [7:0]  rmem_q;
-    reg  [7:0]  rok, rnx;
-    reg  [4:0]  rlen [0:7];
-    reg  [2:0]  r_slot;
-    reg         r_any;
-    // copying one of them into base_m / base_k after a change of endpoint
-    reg         ld_pm, ld_pk, ld_on, ld_k, ld_v;
-    reg  [2:0]  ld_slot;
-    reg  [4:0]  ld_i;
-    reg  [3:0]  ld_iq;
-    reg  [7:0]  ld_b0;
-    reg         r_fly, r_pid1;
-    reg [1:0]   r_kind, r_wait;
-    reg [4:0]   r_cnt;
-
-    // ---- the report being made
-    reg         syn, mask, was_resend, redo;
-    reg [3:0]   mask_t;
-    reg [1:0]   s_kind, swait;
-    reg [5:0]   s_idx, s_len;
-    reg [15:0]  s_crc;
-    reg         resend_m, resend_k;
-    reg         self_pend, selfgo;
-    reg [1:0]   self_kind;
-    reg [2:0]   self_cnt;
-
-    wire        want_m = add_moving || m_dirty;
-    // Whether the next NAK is to be replaced is worked out a clock ahead: the device
-    // answers many clocks after the token that set arm_kind, and this keeps the logic
-    // in front of the byte path short.
-    reg         trig_ok, trig_ny;
-    reg         s_sp;                   // the report being made answers a complete-split
-    reg [1:0]   sp_mk;                  // {mouse, keyboard}: made in this split transaction
-    reg         m_new, k_new;           // a change that is in no report yet
-    reg [2:0]   sp_slot_m, sp_slot_k;
-    always @(posedge clk) begin
-        trig_ok <= en && go && !syn &&
-                   ((arm_kind == K_MOUSE && want_m  && bok_m && !resend_m && go_len == {1'b0, blen_m}) ||
-                    (arm_kind == K_KBD   && k_dirty && bok_k && !resend_k && go_len == {1'b0, blen_k}));
-        trig_ny <= arm_csp && ((arm_kind == K_MOUSE && sp_mk[1]) || (arm_kind == K_KBD && sp_mk[0]));
-    end
-    wire        trig_a = d_sop && !mask && !syn && trig_ok &&
-                         (d_data == PID_NAK || (trig_ny && d_data == PID_NYET));
-    wire        start  = trig_a || selfgo;
-    wire [1:0]  start_kind = selfgo ? self_kind : arm_kind;
-    wire        start_pid1 = (start_kind == K_MOUSE) ? next_m ^ flip_m : next_k ^ flip_k;
-
-    wire        r_ok      = h_sop ? h_data == PID_ACK : 1'b1;
-    wire        real_sop  = d_sop && !mask && !syn && !selfgo;
-    wire        swap_real = real_sop && d_is_data &&
-                            arm_slot_v && flip[arm_slot];
-
-    wire [3:0]  bi       = s_idx[3:0];
-    // the mouse's "nothing new" report, kept ready: report ID, button bytes as last
-    // seen, everything else 0
-    reg [127:0] made_m;
-    integer     mi;
-    always @(posedge clk)
-        for (mi = 0; mi < 16; mi = mi + 1)
-            made_m[8*mi +: 8] <= (mi == 0 && m_id != 8'd0) ? m_id :
-                                 (m_btn_n != 5'd0 && (mi == m_btn_off ||
-                                                      (m_btn_n > 5'd8 && mi == m_btn_off + 6'd1)))
-                                     ? base_m[8*mi +: 8] : 8'd0;
-    wire [7:0]  pay_byte = (s_kind == K_MOUSE) ? made_m[8*bi +: 8] : base_k[8*bi +: 8];
-    wire [7:0]  syn_byte = (s_idx <  s_len)        ? pay_byte :
-                           (s_idx == s_len)        ? ~s_crc[7:0] : ~s_crc[15:8];
-
-    assign s_sop   = real_sop || selfgo;
-    assign s_made  = start;
-    assign s_valid = syn ? (s_idx < s_len + 6'd2) : (d_valid && !mask);
-    assign s_eop   = syn ? (s_idx == s_len + 6'd2) : (d_eop && !mask);
-    assign s_err   = !syn && d_err && !mask;
-    assign s_data  = start     ? (start_pid1 ? PID_DATA1 : PID_DATA0) :
-                     syn       ? syn_byte :
-                     swap_real ? (d_data == PID_DATA0 ? PID_DATA1 : PID_DATA0) : d_data;
-
-    // host -> device: the ACK of a made report stops here; a poll that has to be
-    // answered from here is damaged in its last byte
-    wire kill = en && ((tk_hit == K_MOUSE && resend_m) || (tk_hit == K_KBD && resend_k));
-    assign h_sop_o  = h_sop && !(en && swait != 2'd0 && h_data == PID_ACK);
-    assign h_data_o = kill ? h_data ^ 8'hF8 : h_data;
-
-    // ---- requests that reset the device's toggle
-    reg [1:0]  su, su_n;
-    reg [7:0]  su_b0;
-    reg [6:0]  su_addr;                 // the device the SETUP is addressed to
-    reg [7:0]  su_m;                    // its endpoint-table entries
-    integer    sm;
-    always @(posedge clk)
-        for (sm = 0; sm < 8; sm = sm + 1)
-            su_m[sm] <= ep_table[24*sm + 13 +: 7] == su_addr;
-    wire       su_hit = h_valid && su == 2'd2 && su_n == 2'd1 &&
-                        ((su_b0 == 8'h02 && h_data == 8'h01) ||     // CLEAR_FEATURE, endpoint
-                         (su_b0 == 8'h00 && h_data == 8'h09) ||     // SET_CONFIGURATION
-                         (su_b0 == 8'h01 && h_data == 8'h0B));      // SET_INTERFACE
-
-    integer    fi;
-    reg [4:0]  btn_set_q, btn_clr_q;
-    reg [47:0] key_add_q;
-    reg [31:0] key_blk_q;
-
-    always @(posedge clk) begin
-        selfgo <= 1'b0;
-
-        if (rst || !en) begin
-            // The host being one report ahead of the device is still true after a
-            // suspend and resume: flip is kept through those.
-            bok_m <= 1'b0;  bok_k <= 1'b0;
-            if (rst || clear) flip <= 8'd0;
-            next_m <= 1'b0;  next_k <= 1'b0;
-            r_fly <= 1'b0;  r_wait <= 2'd0;
-            syn <= 1'b0;  mask <= 1'b0;  swait <= 2'd0;  was_resend <= 1'b0;  redo <= 1'b0;
-            resend_m <= 1'b0;  resend_k <= 1'b0;  self_pend <= 1'b0;
-            su <= 2'd0;
-            rok <= 8'd0;  r_any <= 1'b0;
-            ld_pm <= 1'b0;  ld_pk <= 1'b0;  ld_on <= 1'b0;  ld_v <= 1'b0;
-            m_dirty <= 1'b0;  k_dirty <= 1'b0;  m_new <= 1'b0;  k_new <= 1'b0;
-            sp_mk <= 2'd0;
-            btn_set_q <= 5'd0;  btn_clr_q <= 5'd0;  key_add_q <= 48'd0;  key_blk_q <= 32'd0;
-        end else begin
-            // ---- the device's own reports: keep the last one the host ACKed
-            if (real_sop) begin
-                r_fly  <= arm_slot_v && d_is_data;
-                r_kind <= arm_kind;
-                r_slot <= arm_slot;
-                r_pid1 <= d_data == PID_DATA1;
-                r_cnt  <= 5'd0;
-                r_wait <= 2'd0;
-                r_any  <= 1'b0;
-                if (arm_slot_v && d_is_data) rok[arm_slot] <= 1'b0;
-            end
-            if (d_valid && !mask && r_fly) begin
-                if (r_cnt < 5'd16) sh[8*r_cnt[3:0] +: 8] <= d_data;
-                if (r_cnt != 5'd31) r_cnt <= r_cnt + 5'd1;
-            end
-            if (d_eop && !mask && r_fly) begin
-                r_fly <= 1'b0;
-                if (!d_err && r_cnt >= 5'd3) begin
-                    r_wait <= r_kind;
-                    r_any  <= 1'b1;
-                end
-            end
-
-            // ---- after a change of endpoint: its last report out of the memory
-            ld_v  <= 1'b0;
-            ld_iq <= ld_i[3:0];
-            if (ld_v) begin
-                if (ld_k) base_k[8*ld_iq +: 8] <= rmem_q;
-                else      base_m[8*ld_iq +: 8] <= rmem_q;
-                if (ld_iq == 4'd0) ld_b0 <= rmem_q;
-            end
-            if (ld_on) begin
-                if (!rok[ld_slot] || ld_slot != (ld_k ? k_slot : m_slot)) begin
-                    ld_on <= 1'b0;                      // gone, or a new report is coming in
-                end else if (!ld_i[4]) begin
-                    ld_v <= 1'b1;
-                    ld_i <= ld_i + 5'd1;
-                end else if (!ld_v) begin
-                    ld_on <= 1'b0;
-                    if (ld_k) begin
-                        if (k_id == 8'd0 || ld_b0 == k_id) begin
-                            blen_k <= rlen[ld_slot];  next_k <= rnx[ld_slot];  bok_k <= 1'b1;
-                        end
-                    end else if (m_id == 8'd0 || ld_b0 == m_id) begin
-                        blen_m <= rlen[ld_slot];  next_m <= rnx[ld_slot];  bok_m <= 1'b1;
-                    end
-                end
-            end else if ((ld_pm || ld_pk) && !settle) begin     // m_id is the new entry's
-                ld_on   <= 1'b1;
-                ld_k    <= !ld_pm;
-                ld_slot <= ld_pm ? m_slot : k_slot;
-                ld_i    <= 5'd0;
-                if (ld_pm) ld_pm <= 1'b0; else ld_pk <= 1'b0;
-            end
-
-            // ---- the report being made
-            if (start) begin
-                syn    <= 1'b1;
-                s_kind <= start_kind;
-                s_slot <= (start_kind == K_MOUSE) ? m_slot : k_slot;
-                s_idx  <= 6'd0;
-                s_len  <= (start_kind == K_MOUSE) ? {1'b0, blen_m} : {1'b0, blen_k};
-                s_crc  <= 16'hFFFF;
-                was_resend <= selfgo;
-                s_sp   <= trig_a && arm_csp;
-                if (trig_a) begin
-                    mask   <= 1'b1;             // the rest of the device's NAK
-                    mask_t <= 4'd15;
-                end
-            end else if (syn) begin
-                s_idx <= s_idx + 6'd1;
-                if (s_idx < s_len) s_crc <= crc16_byte(s_crc, pay_byte);
-                if (s_idx == s_len + 6'd2) begin
-                    syn   <= 1'b0;
-                    if (!s_sp) begin
-                        swait <= s_kind;
-                    end else if (s_kind == K_MOUSE) begin
-                        sp_mk[1]  <= 1'b1;
-                        sp_slot_m <= s_slot;
-                    end else begin
-                        sp_mk[0]  <= 1'b1;
-                        sp_slot_k <= s_slot;
-                    end
-                end
-            end
-            if (mask && !start) begin
-                mask_t <= mask_t - 4'd1;
-                if (d_eop || mask_t == 4'd0) mask <= 1'b0;
-            end
-
-            // ---- a poll answered from here: start a few clocks after the token
-            if (kill) begin
-                self_pend <= 1'b1;
-                self_kind <= tk_hit;
-                self_cnt  <= 3'd4;
-            end else if (self_pend) begin
-                self_cnt <= self_cnt - 3'd1;
-                if (self_cnt == 3'd0) begin
-                    self_pend <= 1'b0;
-                    selfgo    <= 1'b1;
-                end
-            end
-
-            // ---- host side
-            if (h_sop || sp_good) begin
-                r_wait <= 2'd0;
-                r_any  <= 1'b0;
-                if (r_any && r_ok) begin
-                    rok[r_slot]  <= r_cnt <= 5'd18;
-                    rlen[r_slot] <= r_cnt - 5'd2;
-                    rnx[r_slot]  <= !r_pid1;
-                end
-                if (r_wait != 2'd0 && r_ok) begin
-                    if (r_wait == K_MOUSE) begin
-                        next_m <= !r_pid1;
-                        if (m_id == 8'd0 || sh[7:0] == m_id) begin
-                            base_m <= sh;  blen_m <= r_cnt - 5'd2;  bok_m <= r_cnt <= 5'd18;
-                        end
-                    end else begin
-                        next_k <= !r_pid1;
-                        if (k_id == 8'd0 || sh[7:0] == k_id) begin
-                            base_k <= sh;  blen_k <= r_cnt - 5'd2;  bok_k <= r_cnt <= 5'd18;
-                        end
-                    end
-                end
-            end
-            if (h_sop) begin
-                swait  <= 2'd0;
-                if (swait != 2'd0) begin
-                    if (h_data == PID_ACK) begin
-                        flip[s_slot] <= !flip[s_slot];
-                        if (swait == K_MOUSE) resend_m <= 1'b0; else resend_k <= 1'b0;
-                        // a report that was offered twice may have been dropped by the
-                        // host as a repeat: what it carried besides the take goes again
-                        redo <= was_resend;
-                    end else begin
-                        if (swait == K_MOUSE) resend_m <= 1'b1; else resend_k <= 1'b1;
-                    end
-                end
-
-                su <= (h_data == PID_SETUP) ? 2'd1 :
-                      (su == 2'd1 && h_data == PID_DATA0) ? 2'd2 : 2'd0;
-                su_n <= 2'd0;
-            end else if (h_valid && su == 2'd1 && su_n == 2'd0) begin
-                su_addr <= h_data[6:0];     // first byte after the SETUP PID is the address
-                su_n    <= 2'd1;
-            end else if (h_valid && su == 2'd2) begin
-                if (su_n == 2'd0) su_b0 <= h_data;
-                if (su_n != 2'd3) su_n <= su_n + 2'd1;
-            end
-
-            // ---- changes still to reach the host
-            // A change that comes after the report that is being counted had started
-            // is not in it (behind a hub the count comes a whole poll later): m_new /
-            // k_new keep it waiting.
-            if (ackd != 2'd0) begin
-                if (ackd == K_MOUSE) m_dirty <= redo || m_new; else k_dirty <= redo || k_new;
-                if (redo) begin m_dirty <= 1'b1;  k_dirty <= 1'b1; end
-                redo <= 1'b0;
-            end
-            if (go && ((start && start_kind == K_MOUSE) || (real_sop && d_is_data && arm_kind == K_MOUSE)))
-                m_new <= 1'b0;
-            if (go && ((start && start_kind == K_KBD) || (real_sop && d_is_data && arm_kind == K_KBD)))
-                k_new <= 1'b0;
-            if (selfgo) begin
-                if (self_kind == K_MOUSE) m_new <= 1'b0; else k_new <= 1'b0;
-            end
-            btn_set_q <= btn_set;  btn_clr_q <= btn_clr;
-            key_add_q <= key_add;  key_blk_q <= key_blk;
-            if (btn_set != btn_set_q || btn_clr != btn_clr_q) begin m_dirty <= 1'b1;  m_new <= 1'b1; end
-            if (key_add != key_add_q || key_blk != key_blk_q) begin k_dirty <= 1'b1;  k_new <= 1'b1; end
-
-            // ---- split: a report made here counts once the host starts the next
-            // split transaction on that endpoint (or the endpoint is no longer chosen)
-            if (sp_mk[1] && (ss_hit == K_MOUSE || m_slot != m_slot_q)) begin
-                flip[sp_slot_m] <= !flip[sp_slot_m];
-                sp_mk[1] <= 1'b0;
-            end
-            if (sp_mk[0] && (ss_hit == K_KBD || k_slot != k_slot_q)) begin
-                flip[sp_slot_k] <= !flip[sp_slot_k];
-                sp_mk[0] <= 1'b0;
-            end
-
-            // ---- toggle reset on the device
-            // also when another endpoint is chosen: the stored report, its length and
-            // the device's next PID belong to the old one, and the new one's are fetched
-            m_slot_q <= m_slot;
-            k_slot_q <= k_slot;
-            if ((su_hit && su_m[m_slot]) || !ep_have[1] || m_slot != m_slot_q) begin
-                bok_m <= 1'b0;  resend_m <= 1'b0;
-                ld_pm <= !(su_hit && su_m[m_slot]) && ep_have[1];
-                if (ld_on && !ld_k) ld_on <= 1'b0;
-            end
-            if ((su_hit && su_m[k_slot]) || !ep_have[0] || k_slot != k_slot_q) begin
-                bok_k <= 1'b0;  resend_k <= 1'b0;
-                ld_pk <= !(su_hit && su_m[k_slot]) && ep_have[0];
-                if (ld_on && ld_k) ld_on <= 1'b0;
-            end
-            if (su_hit) begin
-                self_pend <= 1'b0;  swait <= 2'd0;
-            end
-            if (su_hit && su_m[sp_slot_m]) sp_mk[1] <= 1'b0;
-            if (su_hit && su_m[sp_slot_k]) sp_mk[0] <= 1'b0;
-            for (fi = 0; fi < 8; fi = fi + 1)
-                if (!slot_ok[fi] || (su_hit && su_m[fi])) begin
-                    flip[fi] <= 1'b0;
-                    rok[fi]  <= 1'b0;
-                end
-
-            // a report that came from the hub in two pieces (MDATA then DATA): the
-            // stored "nothing new" report and the next PID belong to the whole report,
-            // which this is not.  Make nothing for that endpoint until one whole report
-            // has been counted again (which rewrites next, base, blen and bok together).
-            if (real_sop && arm_slot_v && arm_csp && d_data == PID_MDATA) begin
-                rok[arm_slot] <= 1'b0;
-                if (arm_kind == K_MOUSE) bok_m <= 1'b0;
-                if (arm_kind == K_KBD)   bok_k <= 1'b0;
-            end
-        end
-    end
-
-    // the memory: written as a report goes by, read one byte a clock when copying
-    always @(posedge clk) begin
-        if (en && d_valid && !mask && r_fly && r_cnt < 5'd16)
-            rmem[{r_slot, r_cnt[3:0]}] <= d_data;
-        rmem_q <= rmem[{ld_slot, ld_i[3:0]}];
-    end
-endmodule
-
-// -------------------------------------------------------------------------------------
 // Wrapper: what usb_relay_core instantiates.  The relay's own link must be high speed.
 //
 // a_cmd, the command side (from km_cmd, or the testbench):
@@ -1805,19 +892,16 @@ module hid_add_input (
     wire [5:0]  axis_block;
     wire [47:0] key_add;
     wire [31:0] key_blk;
-    wire        add_moving, m_want, k_want, mv_ready, key_ready, take_held_o;
+    wire        add_moving, add_empty, m_want, k_want, mv_ready, key_ready, take_held_o;
     wire        m_start, m_ack, m_lost, m_hold, go, live;
-    wire        s_sop, s_valid, s_eop, s_err, m_dirty, k_dirty;
+    wire        s_sop, s_valid, s_eop, s_err;
     wire [7:0]  s_data;
-    wire [1:0]  arm_kind, tk_hit, ackd, ep_have;
-    wire [2:0]  m_slot, k_slot, arm_slot;
-    wire        arm_slot_v;
-    wire [7:0]  slot_ok;
+    wire [2:0]  m_slot, k_slot;
     wire [1:0]  go_kind;
     wire [5:0]  go_len;
     wire [15:0] n_changed;
     wire [7:0]  n_lost;
-    wire        lay_hold, lay_pend, settle;
+    wire        lay_hold, lay_pend;
 
     // the device's own buttons, from the mapped mouse's own last report (not from
     // another mouse, or another report ID on the same endpoint)
@@ -1866,7 +950,7 @@ module hid_add_input (
         .m_start(m_start | fs_p[0]), .m_ack(m_ack | fs_p[1]), .m_lost(m_lost | fs_p[2]),
         .m_hold(m_hold),
         .take_x(take_x), .take_y(take_y), .take_wh(take_wh), .take_pan(take_pan),
-        .add_moving(add_moving),
+        .add_moving(add_moving), .add_empty(add_empty),
         .m_want(m_want), .k_want(k_want), .take_held_o(take_held_o),
         .btn_set(btn_set), .btn_clr(btn_clr), .axis_block(axis_block),
         .key_add(key_add), .key_blk(key_blk)
@@ -1904,74 +988,52 @@ module hid_add_input (
                    fs_on && fs_have && m_want};
     end
 
-    // One register between making a report and changing it: the tracker and the rewrite
-    // both work on this registered stream.
-    reg        q_sop, q_valid, q_eop, q_err, q_made;
-    reg  [7:0] q_data;
-    wire       arm_csp, sp_good, ev_add;
-    wire [1:0] ss_hit;
-    always @(posedge clk) begin
-        q_data <= s_data;
-        q_made <= s_made;
-        if (rst) {q_sop, q_valid, q_eop, q_err} <= 4'd0;
-        else     {q_sop, q_valid, q_eop, q_err} <= {s_sop, s_valid, s_eop, s_err};
-    end
+    // ---- high speed: every HID report is held for one poll (hid_hold.v) and changed
+    // on its way out (hid_hs_rewrite)
+    wire        ev_start, ev_byte, ev_commit, ev_mod, ev_made, ev_add, m_have;
+    wire [2:0]  ev_slot;
+    wire [4:0]  ov_btn_set, ov_btn_clr;
+    wire [47:0] ov_key_add;
+    wire [31:0] ov_key_blk;
 
-    hid_track u_track (
+    hid_hold u_hold (
         .clk(clk), .rst(rst), .en(hs_en),
         .h_sop(h_sop), .h_valid(h_valid), .h_data(h_data),
-        .d_sop(q_sop), .d_valid(q_valid), .d_data(q_data), .d_eop(q_eop), .d_err(q_err),
-        .ep_table(ep_table), .sel_m(sel_m), .sel_k(sel_k), .m_id(m_id), .k_id(k_id),
-        // a take kept after a lost ACK has to go into the repeat, whatever else waits
-        .m_want(m_want || m_dirty || take_held_o), .k_want(k_want || k_dirty), .rw_live(live),
-        .d_made(q_made), .rpt_end(rpt_end), .rpt_ok(rpt_ok), .rpt_slot(rpt_slot),
-        .lay_pend(lay_pend), .lay_hold(lay_hold), .settle(settle),
-        .arm_csp(arm_csp), .ss_hit(ss_hit), .sp_good(sp_good), .ev_add(ev_add),
-        .arm_kind(arm_kind), .tk_hit(tk_hit), .ackd(ackd), .ep_have(ep_have),
-        .m_slot(m_slot), .k_slot(k_slot), .arm_slot(arm_slot), .arm_slot_v(arm_slot_v), .slot_ok(slot_ok),
-        .ev_start(ev_start), .ev_byte(ev_byte), .ev_commit(ev_commit), .ev_mod(ev_mod),
+        .d_sop(d_sop), .d_valid(d_valid), .d_data(d_data), .d_eop(d_eop), .d_err(d_err),
+        .ep_table(ep_table), .sel_m(sel_m), .sel_k(sel_k),
+        .m_id(m_id), .k_id(k_id), .m_btn_off(m_btn_off), .m_btn_n(m_btn_n),
+        .add_moving(add_moving), .add_empty(add_empty), .m_want(m_want), .k_want(k_want),
+        .btn_set(btn_set), .btn_clr(btn_clr), .key_add(key_add), .key_blk(key_blk),
+        .lay_pend(lay_pend), .lay_hold(lay_hold),
+        .s_sop(s_sop), .s_valid(s_valid), .s_data(s_data), .s_eop(s_eop), .s_err(s_err),
         .go(go), .go_kind(go_kind), .go_len(go_len),
+        .ov_btn_set(ov_btn_set), .ov_btn_clr(ov_btn_clr),
+        .ov_key_add(ov_key_add), .ov_key_blk(ov_key_blk),
+        .h_sop_o(h_sop_o), .h_data_o(h_data_o),
         .m_start(m_start), .m_ack(m_ack), .m_lost(m_lost), .m_hold(m_hold),
+        .ev_start(ev_start), .ev_byte(ev_byte), .ev_commit(ev_commit), .ev_mod(ev_mod),
+        .ev_made(ev_made), .ev_add(ev_add), .ev_slot(ev_slot),
+        .m_slot(m_slot), .k_slot(k_slot), .m_have_o(m_have),
         .n_changed(n_changed), .n_lost(n_lost)
     );
 
-    hid_idle u_idle (
-        .clk(clk), .rst(rst), .en(hs_en), .clear(clear),
-        .h_sop(h_sop), .h_valid(h_valid), .h_data(h_data),
-        .d_sop(d_sop), .d_valid(d_valid), .d_data(d_data), .d_eop(d_eop), .d_err(d_err),
-        .arm_kind(arm_kind), .go(go), .go_len(go_len), .tk_hit(tk_hit), .ackd(ackd),
-        .ep_have(ep_have),
-        .m_slot(m_slot), .k_slot(k_slot), .arm_slot(arm_slot), .arm_slot_v(arm_slot_v), .slot_ok(slot_ok),
-        .arm_csp(arm_csp), .ss_hit(ss_hit), .sp_good(sp_good), .settle(settle),
-        .m_id(m_id), .k_id(k_id), .ep_table(ep_table),
-        .m_btn_off(m_btn_off), .m_btn_n(m_btn_n),
-        .add_moving(add_moving), .btn_set(btn_set), .btn_clr(btn_clr),
-        .key_add(key_add), .key_blk(key_blk),
-        .s_sop(s_sop), .s_valid(s_valid), .s_data(s_data), .s_eop(s_eop), .s_err(s_err),
-        .s_made(s_made),
-        .h_sop_o(h_sop_o), .h_data_o(h_data_o),
-        .m_dirty(m_dirty), .k_dirty(k_dirty)
-    );
-
     // for the report stream
-    wire ev_start, ev_byte, ev_commit, ev_mod, s_made;
-    reg  made_cur;
     always @(posedge clk) begin
-        if (s_sop) made_cur <= s_made;
         if (rst) x_ev <= 53'd0;
         else     x_ev <= {btn_set, ev_add ? take_wh[7:0] : 8'd0, ev_add ? take_y : 16'd0,
-                          ev_add ? take_x : 16'd0, made_cur, ev_mod, ev_commit, arm_slot,
+                          ev_add ? take_x : 16'd0, ev_made, ev_mod, ev_commit, ev_slot,
                           ev_byte, ev_start};
     end
 
-    assign d_sop_o   = q_sop;
-    assign d_valid_o = q_valid;
-    assign d_eop_o   = q_eop;
-    assign d_err_o   = q_err;
+    assign d_sop_o   = s_sop;
+    assign d_valid_o = s_valid;
+    assign d_eop_o   = s_eop;
+    assign d_err_o   = s_err;
 
+    // buttons and keys as hid_hold took them when the packet started
     hid_hs_rewrite u_rw (
         .clk(clk), .rst(rst),
-        .s_sop(q_sop), .s_valid(q_valid), .s_data(q_data),
+        .s_sop(s_sop), .s_valid(s_valid), .s_data(s_data),
         .go(go), .go_kind(go_kind), .go_len(go_len),
         .m_id(m_id), .m_btn_off(m_btn_off), .m_btn_n(m_btn_n), .m_x_off(m_x_off), .m_x_w(m_x_w),
         .m_y_off(m_y_off), .m_y_w(m_y_w), .m_wh_off(m_wh_off), .m_wh_w(m_wh_w),
@@ -1979,8 +1041,8 @@ module hid_add_input (
         .k_id(k_id), .k_mod_ok(k_mod_ok), .k_mod_off(k_mod_off), .k_keys_off(k_keys_off),
         .k_n_keys(k_n_keys), .k_bm_off(k_bm_off), .k_bm_first(k_bm_first), .k_bm_n(k_bm_n),
         .take_x(take_x), .take_y(take_y), .take_wh(take_wh), .take_pan(take_pan),
-        .btn_set(btn_set), .btn_clr(btn_clr), .axis_block(axis_block),
-        .key_add(key_add), .key_blk(key_blk),
+        .btn_set(ov_btn_set), .btn_clr(ov_btn_clr), .axis_block(axis_block),
+        .key_add(ov_key_add), .key_blk(ov_key_blk),
         .o_data(d_data_o), .live(live)
     );
 endmodule

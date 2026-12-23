@@ -1,7 +1,9 @@
 # Control link over a CH343 serial chip
 
 **Status: built and tested in simulation; places and routes next to the relay. Never run
-on hardware, never flashed.** The command parser is not connected to it yet.
+on hardware, never flashed.** On a board the control link has only run over the USB
+command port instead (`syn/build.py --usb-port`, docs/HARDWARE-BRINGUP.md), which carries
+the same bytes and needs no module.
 
 The second PC talks to the FPGA through a CH343 USB-to-serial module, the chip MAKCU
 devices use. To the PC it is an ordinary COM port, using the serial driver built into

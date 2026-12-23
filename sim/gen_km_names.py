@@ -21,7 +21,7 @@ CMDS = ["UNKNOWN", "NOTYET", "VERSION", "ECHO", "APIVER", "BUTTON", "CLICK", "MO
         "MOVENOW", "WHEEL", "PAN", "MO", "MOVETO", "GETPOS", "SCREEN", "SILENT", "MOVING",
         "LOCK", "MOVEMASK", "WHEELMASK", "BUTTONS", "BAUD", "AUTOREL", "HEARTBEAT", "DOWN",
         "UP", "PRESS", "INIT", "ISDOWN", "MULTIDOWN", "MULTIUP", "MULTIPRESS", "STRING", "MASK",
-        "CURVE", "PLAY", "STOP", "EP", "USE"]
+        "CURVE", "PLAY", "STOP", "EP", "USE", "STEP"]
 C = {n: i for i, n in enumerate(CMDS)}
 
 # MAKCU km.* names -> (command, sub-index)
@@ -50,7 +50,7 @@ NAMES = {
     "multipress": ("MULTIPRESS", 0), "string": ("STRING", 0),
     "mask": ("MASK", 0), "disable": ("MASK", 0),
     # not MAKCU: the curve renderer (rtl/curve_render.v)
-    "curve": ("CURVE", 0), "play": ("PLAY", 0), "stop": ("STOP", 0),
+    "curve": ("CURVE", 0), "play": ("PLAY", 0), "stop": ("STOP", 0), "step": ("STEP", 0),
     # not MAKCU: which device and endpoint to add input to (several behind a hub)
     "ep": ("EP", 0), "use_mouse": ("USE", 0), "use_kbd": ("USE", 1),
 }

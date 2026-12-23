@@ -48,7 +48,9 @@ module relay_ctrl #(
     parameter [12:0]  T_RSTDET    = 13'd180,        // 3 us    SE0 from the host = reset
     parameter [12:0]  T_KLONG     = 13'd6000,       // 100 us  K this long is resume, not data
     parameter [7:0]   H_OTG_CTRL  = 8'h00,          // host side: no pull-downs, do not drive VBUS
-    parameter [7:0]   D_OTG_CTRL  = 8'h66           // device side: DrvVbus, DrvVbusExternal, both pull-downs
+    parameter [7:0]   D_OTG_CTRL  = 8'h66,          // device side: DrvVbus, DrvVbusExternal, both pull-downs
+    parameter         SWAP_DPDM   = 1'b0            // 1: set the PHYs' DP/DM swap bit at start-up, for
+                                                    // boards that cross D+ and D- between PHY and connector
 ) (
     input  wire       clk,
     input  wire       rst,
@@ -102,7 +104,9 @@ module relay_ctrl #(
                      OP_EXIT  = 2'd2;
 
     localparam [5:0] REG_FUNC_CTRL = 6'h04,
-                     REG_OTG_CTRL  = 6'h0A;
+                     REG_OTG_CTRL  = 6'h0A,
+                     REG_SWAP      = 6'h39;   // USB3343 DP/DM swap: boards that cross DP/DM
+                                              // between the PHY and the connector (Cynthion r1.4)
 
     // Function Control values.  [1:0] XcvrSelect, [2] TermSelect, [4:3] OpMode, [6] SuspendM.
     localparam [7:0] FC_FS      = 8'h45,    // FS transceiver, FS termination, normal
@@ -111,6 +115,9 @@ module relay_ctrl #(
                      FC_HS      = 8'h40,    // HS transceiver, HS termination, normal
                      FC_HCHIRP  = 8'h50,    // host port in reset: HS termination, chirp mode
                      FC_DCHIRP  = 8'h54;    // device in reset: FS termination, chirp mode
+
+    localparam [7:0] SWAP_VAL = 8'h06;      // USB3343 reg 0x39: reset value 0x04 with SwapDP/DM set
+    localparam       SWAP_EN  = SWAP_DPDM ? 1'b1 : 1'b0;
 
     localparam [1:0] LS_SE0 = 2'b00, LS_J = 2'b01, LS_K = 2'b10;
 
@@ -181,7 +188,10 @@ module relay_ctrl #(
                      ST_RS_HHS    = 6'd55,
                      ST_RS_DEXIT  = 6'd56,
                      ST_RS_DHS    = 6'd57,
-                     ST_HI_DFS    = 6'd58;
+                     ST_HI_DFS    = 6'd58,
+                     // DP/DM swap: set the PHY swap bit before the link starts (SWAP_EN only)
+                     ST_H_SWAP    = 6'd59,
+                     ST_D_SWAP    = 6'd60;
 
     reg [5:0]  st;
     reg [23:0] tmr;                 // time in the current state
@@ -224,6 +234,8 @@ module relay_ctrl #(
         c_data   = 8'h00;
         c_next   = ST_RESET;
         case (st)
+            ST_H_SWAP:    begin c_addr = REG_SWAP; c_data = SWAP_VAL;              c_next = ST_D_SWAP;   end
+            ST_D_SWAP:    begin c_port_d = 1'b1; c_addr = REG_SWAP; c_data = SWAP_VAL; c_next = ST_H_OTG; end
             ST_H_OTG:     begin c_addr = REG_OTG_CTRL; c_data = H_OTG_CTRL;  c_next = ST_H_OFF;     end
             ST_H_OFF:     begin c_data = FC_NODRIVE;                         c_next = ST_D_OTG;     end
             ST_D_OTG:     begin c_port_d = 1'b1; c_addr = REG_OTG_CTRL; c_data = D_OTG_CTRL; c_next = ST_D_FS; end
@@ -454,7 +466,7 @@ module relay_ctrl #(
                 ST_BOOT: begin
                     if (tmr == T_PHY_BOOT) begin
                         tmr <= 24'd0;
-                        st  <= ST_H_OTG;
+                        st  <= SWAP_EN ? ST_H_SWAP : ST_H_OTG;
                     end
                 end
 
