@@ -38,14 +38,17 @@ class Km:
         u.clock(rst=1)
         u.clock(rst=1)
 
-    def run(self, data, idle=3000):
-        """Send bytes, then wait.  Returns (reply bytes, events)."""
+    def run(self, data, idle=3000, limit=None):
+        """Send bytes, then wait.  Returns (reply bytes, events).  With tx_ready low the
+        reply bytes mean nothing (the byte on offer is seen again every clock)."""
         u = self.u
         if isinstance(data, str):
             data = data.encode()
         q = list(data)
-        tx, ev, n = bytearray(), [], 0
+        tx, ev, n, steps = bytearray(), [], 0, 0
         while q or n < idle:
+            steps += 1
+            assert limit is None or steps < limit, "the bytes sent were never all taken"
             kw = {}
             if q and u.get("rx_ready"):
                 kw = dict(rx_data=q.pop(0), rx_valid=1)
@@ -126,6 +129,38 @@ def test_buttons_and_locks(km):
     assert k.cmd("km.middle()", b"1") == []                  # 1 = held on the real mouse
     assert k.cmd("km.left()", b"0") == []
     k.u.set("phys_btn", 0)
+
+
+def test_replies_nobody_reads_do_not_hold_commands_back():
+    """The PC has stopped reading replies.  A MAKCU's serial line never holds a command
+    back for that: what nobody reads is lost.  Every command still runs, at once; the
+    replies that found no room are not sent; and when the PC reads again it gets whole
+    replies only, then the latest button state, and new replies as usual."""
+    import re
+    k = Km()
+    k.cmd("km.buttons(1)")
+    k.u.set("tx_ready", 0)
+    n = 300
+    text = "".join(f"km.move({i},1)" for i in range(1, n + 1))
+    _, ev = k.run(text, limit=40 * len(text) + 5000)
+    assert [e[3] for e in ev if e[0] == "mv"] == list(range(1, n + 1))    # every move, in order
+    k.run("km.left(1)", limit=5000)
+    assert k.levels()[0] == 0b00001                       # a press is not held back either
+    k.u.set("phys_btn", 0b00010)                          # real buttons change meanwhile
+    k.run("", idle=50)
+    k.u.set("phys_btn", 0b00110)
+    k.run("", idle=50)
+
+    k.u.set("tx_ready", 1)                                # the PC reads again
+    tx, _ = k.run("", idle=30000)
+    m = re.fullmatch(rb"((?:km\.move\(\d+,1\)\r\n>>> )+)(.*)", tx, re.S)
+    assert m, tx[-80:]
+    first = re.findall(rb"km\.move\((\d+),1\)", m.group(1))
+    assert [int(x) for x in first] == list(range(1, len(first) + 1))     # the oldest, each whole
+    assert len(first) < n                                 # the rest were thrown away
+    assert m.group(2) == b"km.\x06\r\n", m.group(2)        # then the latest button state, once
+    assert k.cmd("km.left()", b"2") == []                 # and replies come again (2: held by the tool)
+    k.cmd("km.left(0)")
 
 
 def test_keyboard_commands(km):

@@ -379,6 +379,9 @@ module usb_parser #(
     reg        [6:0] t_addr   [0:N_EP-1];
     reg        [3:0] t_ep     [0:N_EP-1];
     reg        [7:0] t_if     [0:N_EP-1];
+    reg  [N_EP-1:0]  t_mp8;                 // wMaxPacketSize of 8 bytes or less
+    reg        [2:0] mp_slot;               // the entry the endpoint descriptor going by made
+    reg              mp_v;
     reg              t_tv     [0:N_EP-1];   // a report has been taken since configuration
     reg              t_tog    [0:N_EP-1];   // its data toggle
     reg  [N_EP-1:0]  t_part;                // last split packet on this entry was MDATA (a tail follows)
@@ -387,7 +390,7 @@ module usb_parser #(
     generate
         for (gi = 0; gi < N_EP; gi = gi + 1) begin : g_tab
             assign ep_table[24*gi +: 24] = {t_valid[gi] && !t_tent[gi], t_cfg[gi], t_kind[gi],
-                                            t_addr[gi], t_ep[gi], 1'b0, t_if[gi]};
+                                            t_addr[gi], t_ep[gi], t_mp8[gi], t_if[gi]};
         end
     endgenerate
 
@@ -586,6 +589,11 @@ module usb_parser #(
                     if (d_type == 8'd4 && d_pos == 8'd6) d_sub   <= pl_data;
                     if (d_type == 8'd4 && d_pos == 8'd7) d_proto <= pl_data;
                     if (d_type == 8'd5 && d_pos == 8'd2) d_epa   <= pl_data;
+                    if (d_type == 8'd5 && d_pos == 8'd2) mp_v    <= 1'b0;
+                    // wMaxPacketSize of the entry just made: bytes 4 and 5
+                    if (d_type == 8'd5 && d_pos == 8'd4 && mp_v) t_mp8[mp_slot] <= pl_data <= 8'd8;
+                    if (d_type == 8'd5 && d_pos == 8'd5 && mp_v && pl_data[2:0] != 3'd0)
+                        t_mp8[mp_slot] <= 1'b0;
                     if (d_type == 8'd5 && d_pos == 8'd3 && d_hid && d_epa[7] &&
                         pl_data[1:0] == 2'b11 && !ad_have && ad_free) begin
                         // HID interrupt IN endpoint
@@ -597,6 +605,9 @@ module usb_parser #(
                         t_ep[ad_slot]    <= d_epa[3:0];
                         t_if[ad_slot]    <= d_ifn;
                         t_tv[ad_slot]    <= 1'b0;
+                        t_mp8[ad_slot]   <= 1'b0;
+                        mp_slot          <= ad_slot;
+                        mp_v             <= 1'b1;
                     end
                     d_pos <= (d_pos + 8'd1 == d_len && d_pos != 8'd0) ? 8'd0 : d_pos + 8'd1;
                 end

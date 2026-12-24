@@ -349,17 +349,45 @@ movement. So the rhythm belongs to the mouse as it is connected and set, not to 
    `km.move(0,0)`, a timed step of (0, 0) and a stored step with the fifth argument make
    one (`add_empty` from `hid_add_state` to `hid_hold`). It replaces a NAK only, never
    goes in front of a report of the mouse's own, and is not made behind a hub.
-3. *Off the mouse's beat.* A mouse set below 8000 Hz NAKs the polls between its beats,
-   and the relay answered whichever poll came first. `hid_hold` now counts microframes
-   (SOF packets) since the PC last took a report of the mouse's own and sorts each such
-   gap by its lowest set bit; every 64 reports the smallest step that 8 or more of them
-   had becomes the beat (1, 2, 4, 8 or 16 microframes). A report is made in place of a NAK
-   only on that beat. Gaps of 48 microframes or more (a pause) are left out. A mouse that
-   reports in every microframe, or at uneven times, has odd gaps and keeps a beat of 1.
-   Simulated for all five beats and a change of rate (`sim/test_hid_hold.py`). On the
-   board it has run with a mouse at 8000 Hz, where the beat is 1, and with a 1000 Hz
-   mouse: of 48,083 gaps between reports while movement was being added, 48,082 were a
-   whole number of milliseconds.
+3. *Off the mouse's rhythm.* A mouse set below 8000 Hz NAKs the polls between its
+   reports, and the relay answered whichever poll came first. A first version worked out
+   one beat (1, 2, 4, 8 or 16 microframes) and made reports only on it; on the board, with
+   a 1000 Hz mouse, 48,082 of 48,083 gaps between reports with added movement were then a
+   whole number of milliseconds. That was not enough for every mouse: one at 125 or 250 Hz
+   has gaps longer than it could count, and one whose reports come at uneven times (a
+   receiver measured at 0.75 and 1.25 ms in turn) was given a beat of 2 microframes, four
+   times its real rate.
+   `hid_hold` now keeps the mouse's own gaps instead. It counts microframes (SOF packets)
+   from one movement report of the mouse to the next, and stores the last 2048 such gaps
+   in a block RAM, up to 126 microframes each. A gap is stored when the two reports that
+   bound it both carry fast movement (4 counts or more on an axis), since a slow hand
+   skips reports and that is not the mouse's rhythm, or when it and the gap before it are
+   1 or 2 microframes (a mouse at 4000 or 8000 Hz, whose reports seldom carry 4 counts).
+   A gap that two or more of the gaps being played fit into is taken for a pause and left
+   out. Fifteen gaps in a row that do not fit what is being played (too long, or half as
+   long or less) mean the mouse was set to another rate: everything is forgotten and
+   learned again. When the mouse lies still the stored gaps are played back in the order
+   they came, round and round, and a report is made in place of a NAK only where one of
+   them ends. Until 8 gaps are known a report is made at any poll. Nothing is set per
+   mouse.
+
+   The size matters. A first build kept 64 gaps. A wireless mouse now and then sends a
+   report a little late and the next one early; one such pair in a ring of 64 came round
+   every 64th made report, far more often and more evenly than the mouse does it, and a
+   rule that kept such gaps out made the made reports cleaner than the mouse's own. With
+   2048 gaps the ring holds what the mouse did over its last second or two of fast
+   movement: a rare late report comes back about as often as the mouse makes one, late
+   and early ones stay together, and a stretch of uneven reports comes back as a stretch.
+
+   On the board (docs/HARDWARE-BRINGUP.md): the movement of a hand, recorded as 5,862
+   reports from a 1000 Hz wireless mouse and played back as added input with the mouse
+   lying still, came out as 5,862 reports with the same counts in the same order, the
+   four gaps off the millisecond in it as four gaps off the millisecond. A mouse whose
+   rhythm is uneven (one set to 2000 Hz that sends some of its reports a millisecond
+   apart, in runs) cannot match one recording report for report: the counts are exact,
+   and every gap is one that mouse makes, but they are its remembered gaps and not the
+   recording's. A full-speed mouse plugged straight in does not go through `hid_hold` and
+   has no such memory.
 4. *Plain moves running together.* A plain move was added to one running total, so two
    that arrived inside one of the mouse's report intervals went out as one report with
    their sum, and a program sending a move a millisecond to a 1000 Hz mouse had about
@@ -368,6 +396,40 @@ movement. So the rhythm belongs to the mouse as it is connected and set, not to 
    gives each report the oldest one only. A fifth that arrives while four wait, or a
    larger one, joins the total as before; none is dropped. The same 3,000 moves now
    come out as 3,000 reports, each as sent and in order (`sim/test_add_queue.py`).
+5. *A report in front of the mouse's own.* While the mouse was sending, something to be
+   added went out at once on a made report, and the mouse's own report followed one poll
+   later: two reports 125 us apart from a mouse that sends one a millisecond. Nothing is
+   made in place of a report of the mouse's own any more. What is waiting goes into that
+   report when it is handed over, and a report is made only where the mouse answers NAK.
+   Found by review, shown in simulation (`sim/test_hid_hold.py`). On the board, with
+   movement added for three seconds while the hand moved a 1000 Hz mouse: every count sent
+   arrived inside the mouse's own reports, 3,004 reports in 3,004 ms, none made.
+6. *Endpoints that are not a mouse or keyboard.* Every HID interrupt-IN endpoint used to
+   be held one poll. A wireless receiver with a third endpoint for 64-byte status reports
+   showed what that costs: the NAK that stands in for a report being stored starts when
+   the report has ended, which for 64 bytes is at the host's time-out. About one such
+   report in ten was answered too late; the host had gone on to its next packet and the
+   receiver, left without its ACK, sent the report again. Only mouse and keyboard
+   endpoints are held now. Any other endpoint passes straight through, unchanged and with
+   the device's own timing.
+7. *Long reports on the mouse's own endpoint.* Another mouse has one endpoint that
+   carries both its 7-byte movement reports and 64-byte reports for its own software.
+   Those are held (reports up to 64 bytes are), and their NAK goes out early, when 33
+   bytes have come, where that is safe: when the endpoint is the only one in the table,
+   so the host has nothing else to ask the device while the report is still arriving.
+   A build that sent the NAK early on any device had the host's next packet run into the
+   end of the report (seen on the board as damaged reports, about one in a thousand).
+   Such a report is not the mouse moving either: only a movement report (the mouse's own
+   report ID) marks time for the rhythm. Before that, each one stopped the made reports
+   for a few report times and the counts came in one lump.
+8. *What is not right yet.* A full-speed mouse plugged straight in, with movement added
+   while the hand moves: the changed report goes to the host some bits behind the mouse's
+   own (`fsls_add`), the host's ACK is late by as much, and about one report in twenty is
+   sent again by the mouse. The host throws the copy away, so nothing is counted twice,
+   but that report's movement arrives a millisecond later. A low-speed mouse passes
+   through, but its descriptors were not read reliably on the board, so nothing is added
+   to it. At 8000 Hz one text command for every report is more than the command port
+   takes in, and two steps then share a report.
 
 **The first report after loading.** A made report is the mouse's last report with the
 movement replaced, so the relay can make none until the mouse has sent one. A mouse that

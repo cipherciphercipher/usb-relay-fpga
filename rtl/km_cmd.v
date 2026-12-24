@@ -586,6 +586,11 @@ endfunction
     reg        txf_pend;
     wire [8:0] txf_used = txf_w - txf_r;
     wire       tx_full  = txf_used >= 9'd508;      // room for the cycle in flight
+    // A PC that has stopped reading replies must not hold commands back: a MAKCU's serial
+    // line never does, what nobody reads is lost.  So a reply is started only while there
+    // is room for an ordinary one, and otherwise is not sent at all.  One that has been
+    // started is written whole (a longer one waits for room, as before).
+    wire       tx_room  = txf_used < 9'd448;
     always @(posedge clk) begin
         if (txf_we) txf[txf_w] <= txf_wd;
         txf_q <= txf[txf_r];
@@ -1614,7 +1619,9 @@ endfunction
             K_IDLE: begin
                 ki <= 0; kv <= 0;
                 if (rep_req && !rep_ack_r) begin
-                    if (rep_bin) begin
+                    if (!tx_room)
+                        rep_ack_r <= 1'b1;        // nobody is reading: this reply is not sent
+                    else if (rep_bin) begin
                         ks <= K_BIN; fb_is_event <= 1'b0; fb_type <= 8'h06; fb_seq <= rep_seq;
                         fb_what <= rep_what; fb_len <= resp_len(rep_what); fb_crc <= 16'hffff;
                     end else if (rep_echo)
@@ -1623,13 +1630,13 @@ endfunction
                         ks <= K_VAL;
                     else
                         ks <= K_PROMPT;
-                end else if (uev_pend) begin
+                end else if (uev_pend && tx_room) begin
                     uev_pend <= 1'b0;
                     ks <= K_BIN; fb_is_event <= 1'b1; fb_type <= 8'h0f; fb_seq <= ev_seq;
                     ev_seq <= ev_seq + 8'd1;
                     fb_mask <= uev_mask; fb_old <= uev_old; fb_ts <= uev_ts;
                     fb_len <= 16'd8 + 3 * popc5(uev_mask); fb_crc <= 16'hffff;
-                end else if (mk_pend) begin
+                end else if (mk_pend && tx_room) begin     // else it waits: the latest state wins
                     mk_pend <= 1'b0; ks <= K_STREAM;
                 end
             end

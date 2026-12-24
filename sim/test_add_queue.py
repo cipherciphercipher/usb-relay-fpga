@@ -161,3 +161,21 @@ def test_takes_add_up_to_the_moves_whatever_happens():
         taken[0] += take[0]
         taken[1] += take[1]
     assert taken == sent and not s.waiting()
+
+
+def test_moves_that_cancel_still_go_out():
+    """A step one way and a step back add up to nothing owed, but they are two reports:
+    they must be seen as waiting and leave one after the other, at once."""
+    s = State()
+    s.move(1, 0)
+    s.move(-1, 0)
+    assert s.waiting()
+    assert s.report() == (1, 0)
+    assert s.waiting()
+    assert s.report() == (-1, 0)
+    assert not s.waiting()
+    s.move(0, 2)
+    s.move(0, -2)
+    s.move(0, 3)
+    assert [s.report() for _ in range(3)] == [(0, 2), (0, -2), (0, 3)]
+    assert not s.waiting()

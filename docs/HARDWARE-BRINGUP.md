@@ -17,20 +17,28 @@ chip. `syn/build.py` builds for grade 6 unless told otherwise.
 | Device detected, unplug detected, device swapped while running | yes |
 | Device enumerates on the PC through the relay | yes: a wired high-speed mouse and a wireless-mouse receiver (composite: mouse, keyboard, vendor) |
 | High-speed negotiation with PC and device, first attempt | yes |
-| High-speed reports relayed, no bad / repeated / lost packet counted | yes, over runs of about ten seconds of movement |
+| High-speed reports relayed, no bad / repeated / lost packet counted | yes, over runs of about ten seconds of movement, at 500 to 8000 reports a second |
 | The build with the control link and report stream (`--ctrl --stream`) relaying | yes |
 | The USB command port (`--usb-port`): a serial port on the second PC with no driver to install | yes |
 | Commands over it: `km.version`, `km.move`, `km.step`, `km.curve`, `km.play`; the report stream (`app0 status`, `app0 record`) | yes |
 | Adding movement to a high-speed mouse, moving and lying still | yes: the cursor moves by exactly what was sent; a stored stroke came back report for report (docs/ADDING-INPUT-DESIGN.md section 9) |
 | A mouse set to 8000, 4000, 2000, 1000 and 500 Hz passing through | yes, no bad packet |
 | Timed steps sent a few milliseconds ahead from the second PC, about 2,100 a second for three seconds | yes: on time to 1.3 ms, every count delivered, every made report on the mouse's 125 us grid |
-| Adding to a 1000 Hz mouse (the beat matching in `hid_hold`) | yes: of 48,083 gaps between reports with added movement, 48,082 were a whole number of milliseconds |
-| Adding to a mouse set to 4000, 2000 or 500 Hz | **no**: simulated only |
+| Adding to a 1000 Hz mouse lying still (the rhythm memory of 2048 gaps in `hid_hold`) | yes: a hand's movement recorded as 5,862 reports and played back as added input came out as 5,862 reports, same counts, same order |
+| Adding while the hand moves a 1000 Hz mouse | yes: every count inside the mouse's own reports, none made, 3,004 reports in 3,004 ms |
+| A mouse set to 500, 1000, 2000, 4000 and 8000 Hz with movement added, lying still and moving | yes: every count delivered at each rate. Lying still, the reports made follow gaps that mouse makes; at 8000 Hz a text command for every report is more than the command port takes in, and steps share reports |
+| A wireless receiver's endpoint for 64-byte status reports | yes: passed straight through, nothing sent again (it was held at first, and about one report in ten was sent again) |
+| A mouse whose one endpoint carries movement and 64-byte reports | yes: 82 long reports, none damaged, none sent again |
+| Five different report layouts read from the descriptor (with and without a report ID, 5 and 16 buttons, a wired and a wireless form of the same mouse) | yes |
+| A full-speed mouse plugged straight in: passing through | yes: two mice, 1000 reports a second, no bad or repeated packet |
+| A full-speed mouse: movement added, lying still | yes: seen from the PC, same counts in the same order |
+| A full-speed mouse: movement added while the hand moves | **partly**: every count arrives, but about one report in twenty is sent again by the mouse (docs/ADDING-INPUT-DESIGN.md section 9, item 8) |
+| A low-speed mouse | passes through; **adding does not work**: its descriptors were not read reliably |
 | The command port under the CH343's USB ID (`--usb-id 1a86:55d3`), opened by WCH's own driver | yes: a program written for a MAKCU found the port, connected, read the buttons and moved the cursor, unchanged |
 | Plain moves kept apart (the move queue): 3,000 `km.move` commands a millisecond apart | yes: 3,000 reports, each carrying one move as sent, in order |
 | The build stored in the configuration flash and loaded from it at power-up | yes |
 | The CH343 serial link, keyboard input, buttons, locks, the other commands | **no** |
-| Full- or low-speed device, hub, suspend and resume, long runs, a second board | **no** |
+| A hub, suspend and resume, long runs, a second board | **no** |
 
 ## What was wrong
 

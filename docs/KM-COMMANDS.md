@@ -11,6 +11,12 @@ over the USB command port (docs/HARDWARE-BRINGUP.md), these have run: `km.versio
 A text command ends at `)`. `km.move(10,-5)`, `.move(10,-5)` and `move(10,-5)` are the
 same. A command with no arguments reads the value back. Replies end with `>>> `.
 
+Replies never hold a command back. If the program on the second PC stops reading them,
+they fill the FPGA's buffer (about 450 bytes) and later ones are not sent, as on a
+serial line nobody reads; every command still runs at once. When the program reads
+again it gets whole replies only, and a button change that happened meanwhile is
+reported once, with the latest state (`sim/test_km.py`).
+
 ## Mouse
 
 | Command | What it does |

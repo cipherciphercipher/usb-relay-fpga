@@ -80,7 +80,8 @@ class ParserTap:
             e = (tab >> (24 * i)) & 0xFFFFFF
             if e >> 23:
                 entries.append(dict(cfg=(e >> 22) & 1, kind=KIND.get((e >> 20) & 3, "?"),
-                                    addr=(e >> 13) & 0x7F, ep=(e >> 9) & 0xF, iface=e & 0xFF))
+                                    addr=(e >> 13) & 0x7F, ep=(e >> 9) & 0xF, iface=e & 0xFF,
+                                    mp8=(e >> 8) & 1))
         return dict(mouse_cnt=v & 0xFFFF, kbd_cnt=(v >> 16) & 0xFFFF,
                     mouse_len=(v >> 32) & 0x7F, kbd_len=(v >> 39) & 0x7F,
                     mouse=((v >> 46) & ((1 << 128) - 1)).to_bytes(16, "little"),
@@ -349,3 +350,24 @@ def test_parser_behind_hub(root, record):
     test_hub.finish(b, hd, record, parser_reports=len(want_m) + len(want_k))
     if root == "hs":
         assert hd.stats["ssplit"] > 10 and hd.stats["csplit"] > 10
+
+
+@pytest.mark.parametrize("mps,small", [(4, 1), (8, 1), (9, 0), (16, 0), (64, 0), (256, 0), (1024, 0)])
+def test_parser_notes_endpoints_with_small_packets(mps, small):
+    """The endpoint table says whether wMaxPacketSize is 8 bytes or less (hid_hold uses it
+    to answer for a first report before it has seen one)."""
+    dd = device_desc(bcd_usb=0x0200, mps0=64, pid=0x0003)
+    cd = config_desc([hid_interface(0, 0x81, len(KBD_REPORT_DESC), 1, mps=mps, interval=1)])
+    func = UsbFunction("kbd-mps", dd, cd, ("Sim", "Sim Keyboard"), {0: KBD_REPORT_DESC})
+    func.add_in_ep(1)
+    func.hs_capable = True
+    b = bench_for("hs", func, seed=23)
+    tap = ParserTap(b)
+    b.sim.at(3 * MS, b.dev.plug)
+
+    def go():
+        yield from bring_up(b, "hs")
+
+    b.run(go(), 400 * MS)
+    t = tap.read()["table"]
+    assert [(e["addr"], e["ep"], e["mp8"]) for e in t] == [(1, 1, small)], t

@@ -176,42 +176,41 @@ def test_move_wheel_and_buttons(record):
         first = [mouse_report(0, 1, 1)] * 3
         assert (yield from burst(b, first)) == first          # the length is learned here
 
-        # Under the one-poll hold the added input rides a report the relay MAKES (the head
-        # of each list below), one poll ahead of the device's own reports, which then pass
-        # through unchanged.  burst() drains the relay fully each time, so every report is
-        # accounted for and nothing bleeds into the next block.
+        # The mouse is sending: what was added goes into the mouse's own next report (the
+        # head of each list below).  No report is made in front of it -- a report one poll
+        # before the mouse's own is one the mouse could not have sent.  burst() drains the
+        # relay fully each time, so nothing bleeds into the next block.
         add.move(100, -50)
         yield 50 * US
         got = yield from burst(b, [mouse_report(0, 3, 4)] * 6)
-        assert unpack(got[0]) == (0, 100, -50, 0), unpack(got[0])     # the added move, made
-        assert got[1:] == [mouse_report(0, 3, 4)] * 6                 # device reports, as sent
+        assert unpack(got[0]) == (0, 103, -46, 0), unpack(got[0])     # the mouse's own + the added move
+        assert got[1:] == [mouse_report(0, 3, 4)] * 5                 # the rest, as sent
         assert not add.stat()["moving"]
 
         add.wheel(-2)
         add.move(-7, 9)
-        add.move(-1, 1)                                       # three commands, one made report
+        add.move(-1, 1)                                       # three commands, one report
         yield 50 * US
         got = yield from burst(b, [mouse_report(0, 0, 0, 1)] * 2)
-        assert unpack(got[0]) == (0, -8, 10, -2)                      # summed move + wheel, made
-        assert got[1:] == [mouse_report(0, 0, 0, 1)] * 2             # device wheel reports, as sent
+        assert unpack(got[0]) == (0, -8, 10, -1), unpack(got[0])      # summed move, wheel -2 + its own 1
+        assert got[1:] == [mouse_report(0, 0, 0, 1)]                  # the other wheel report, as sent
 
         # more than one report can carry: the added 40000 is spread 16383 at a time across
-        # the made report and the first device reports, the rest pass through unchanged
+        # the first device reports, the rest pass through unchanged
         add.move(20000, -20000)
         add.move(20000, -20000)
         yield 50 * US
         got = yield from burst(b, [mouse_report(0, 10, -10)] * 5)
-        assert [unpack(r)[1] for r in got] == [16383, 16393, 7244, 10, 10, 10]
-        assert [unpack(r)[2] for r in got] == [-16383, -16393, -7244, -10, -10, -10]
+        assert [unpack(r)[1] for r in got] == [16393, 16393, 7244, 10, 10]
+        assert [unpack(r)[2] for r in got] == [-16393, -16393, -7244, -10, -10]
 
         # buttons: left held down for the device, right (which the device holds) blocked.
-        # The overlay takes effect on a made report first (left on, no motion), then the
-        # device's own reports arrive with the same mask applied.
+        # The device's own reports arrive with the mask applied; none is made in front.
         add.buttons(on=0b00001, lock=0b00010)
         yield 50 * US
         got = yield from burst(b, [mouse_report(0b00010, 2, 2), mouse_report(0b10110, 0, 0)])
-        assert [unpack(r)[0] for r in got] == [0b00001, 0b00001, 0b10101]
-        assert unpack(got[1])[1:] == (2, 2, 0)                        # motion still passes through
+        assert [unpack(r)[0] for r in got] == [0b00001, 0b10101]
+        assert unpack(got[0])[1:] == (2, 2, 0)                        # motion still passes through
         add.buttons()
         yield 50 * US
         # clearing the hold settles the real button state on a report of its own, then the
@@ -220,12 +219,12 @@ def test_move_wheel_and_buttons(record):
         assert unpack(got[-1]) == (0b00010, 5, 5, 0)
 
         # an axis locked both ways: the device's own X is dropped, added X still goes out
-        # (on the made report), device Y still passes
+        # (in the device's report), device Y still passes
         add.buttons(axis_lock=0b000011)
         add.move(20, 20)
         yield 50 * US
         got = yield from burst(b, [mouse_report(0, 300, 300), mouse_report(0, -300, 7)])
-        assert [unpack(r)[1:3] for r in got] == [(20, 20), (0, 300), (0, 7)]
+        assert [unpack(r)[1:3] for r in got] == [(20, 320), (0, 7)]
         add.buttons()
 
         # discard: what is still waiting is dropped, so no made report -- the device report

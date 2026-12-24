@@ -5,16 +5,17 @@
 // beside the repeater; this file keeps what is waiting to be added for it too.
 // Simulated (sim/test_hid_rewrite.py for the rewrite alone, sim/test_add_hs.py,
 // sim/test_add_kbd.py, sim/test_add_split.py and sim/test_add_fsls.py through the whole
-// relay).  Never run on hardware.
+// relay).  The high-speed path has run on a board (docs/HARDWARE-BRINGUP.md); the hub
+// and full/low-speed paths have not.
 // Plan: docs/ADDING-INPUT-DESIGN.md.
 //
 // Where it sits (clk60 domain):
 //
 //   commands (a_cmd) ---------------------------> hid_add_state --take values, keys-->
 //                                                      ^   |
-//   host PHY bytes  --IN token, ACK--> hid_track ------+   |   start / ack / lost
-//   device PHY bytes ------------------^    | go, length   v
-//   device PHY bytes ----------------------------> hid_hs_rewrite --> hs_channel --> host
+//   host PHY bytes  --IN token, ACK--> hid_hold -------+   |   start / ack / lost
+//   device PHY bytes ------------------^    | stored report v
+//                                           +----> hid_hs_rewrite --> hs_channel --> host
 //
 //   hid_map         where each field sits in a report.  Boot-protocol layout until
 //                   hid_desc_fields (hid_desc.v, inside usb_sniffer) has read the mouse's
@@ -28,15 +29,15 @@
 //                   blocked buttons, added and blocked keys.  Hands out a "take" for
 //                   the next report (clamped to the field width) and only removes it
 //                   from the accumulators when the host ACKs that report.
-//   hid_track       finds the report packets: the host's IN token to the report
-//                   endpoint, the device's DATA packet after it, the host's ACK.
-//   hid_hs_rewrite  changes report bytes in the clock they pass (add to X/Y/wheel,
-//                   set/clear buttons, insert/remove keys) and puts the CRC16 of the
-//                   changed packet where the device's was.  Nothing is held back.
-//   hid_idle        an idle device answers NAK, so there is no report to change.  This
-//                   puts a report of its own in place of the NAK, which then goes
-//                   through hid_hs_rewrite like any other; keeps the host's ACK for it
-//                   from the device; and keeps the DATA0/DATA1 sequence right.
+//   hid_hold        (hid_hold.v) keeps each report of the device and hands it to the
+//                   host one poll later, so the whole report is here before it is
+//                   sent.  An idle device answers NAK, so there is no report to change:
+//                   then it sends a report of its own in place of the NAK, on the
+//                   rhythm the mouse's own reports have had.  Keeps the DATA0/DATA1
+//                   sequence right on both sides.
+//   hid_hs_rewrite  changes the bytes of a report hid_hold sends (add to X/Y/wheel,
+//                   set/clear buttons, insert/remove keys) and corrects the CRC16 that
+//                   follows them to match.
 //   hid_add_input   the wrapper that ties them together.
 //
 // Not covered here, still to do:
@@ -310,8 +311,11 @@ module hid_add_state (
     // a script that waits for "nothing waiting" is not held up.  They are kept all the
     // same: while the report descriptor is being read, in several packets, the relay
     // knows X and Y for a moment before it knows the wheel.
+    // Whole moves that are waiting count even when they add up to nothing: a step right
+    // and a step left are two reports, not none.
     assign add_moving = (cw_x  != 5'd0 && acc_x  != 0) || (cw_y != 5'd0 && acc_y != 0) ||
-                        (cw_wh != 5'd0 && acc_wh != 0) || (m_pan_ok && acc_pan != 0);
+                        (cw_wh != 5'd0 && acc_wh != 0) || (m_pan_ok && acc_pan != 0) ||
+                        (q_n != 3'd0 && (cw_x != 5'd0 || cw_y != 5'd0));
 
     integer i;
     reg     placed;
@@ -1002,6 +1006,7 @@ module hid_add_input (
         .d_sop(d_sop), .d_valid(d_valid), .d_data(d_data), .d_eop(d_eop), .d_err(d_err),
         .ep_table(ep_table), .sel_m(sel_m), .sel_k(sel_k),
         .m_id(m_id), .k_id(k_id), .m_btn_off(m_btn_off), .m_btn_n(m_btn_n),
+        .m_x_off(m_x_off), .m_y_off(m_y_off), .m_p12(m_x_w == 5'd12 && m_y_w == 5'd12),
         .add_moving(add_moving), .add_empty(add_empty), .m_want(m_want), .k_want(k_want),
         .btn_set(btn_set), .btn_clr(btn_clr), .key_add(key_add), .key_blk(key_blk),
         .lay_pend(lay_pend), .lay_hold(lay_hold),
